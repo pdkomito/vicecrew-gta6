@@ -1,0 +1,16 @@
+[package]
+name = "vicecrew"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[features]
+# Keys come from the test tools and not from the keyboard, so that the game can stay behind other windows. Never in a release.
+bench = []
+# The test tools can ask it to leave the world clean before a swap with the game open. Never in a release.
+rehearsal = []
+
+[dependencies]
+vicecrew-core = { path = "../core" }

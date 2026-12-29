@@ -1,0 +1,5 @@
+[package]
+name = "vicecrew-core"
+version = "0.1.0"
+edition = "2021"
+description = "The rules of the gang, the save format, the texts and the screens, with nothing from the game"

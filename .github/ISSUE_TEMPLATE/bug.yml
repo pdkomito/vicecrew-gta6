@@ -1,0 +1,37 @@
+name: Bug
+description: Something is not working
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened?
+      description: What you did, what you expected and what you got.
+    validations:
+      required: true
+  - type: input
+    id: versions
+    attributes:
+      label: Versions
+      placeholder: ViceCrew 0.1.0, VISE 1.1.0
+    validations:
+      required: true
+  - type: input
+    id: controls
+    attributes:
+      label: Keyboard or controller
+      placeholder: Which controller, and how it connects
+  - type: textarea
+    id: log
+    attributes:
+      label: vise.log
+      description: Drag the vise.log file here. It is in your VISE folder.
+    validations:
+      required: true
+  - type: input
+    id: others
+    attributes:
+      label: Other mods installed
+  - type: input
+    id: language
+    attributes:
+      label: Language of your game
