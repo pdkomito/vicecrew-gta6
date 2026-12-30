@@ -1,6 +1,6 @@
 <div align="center">
 
-![ViceCrew: build your own gang inside GTA VI](docs/images/cover.jpg)
+![ViceCrew: the player and four crew members on an Ocean Beach sidewalk at sunset](docs/images/cover.jpg)
 
 ![version 0.1.0](https://img.shields.io/badge/version-0.1.0-f9489e?style=for-the-badge)
 ![GTA VI 1.0.2.1](https://img.shields.io/badge/GTA_VI-1.0.2.1-5b1a73?style=for-the-badge)
