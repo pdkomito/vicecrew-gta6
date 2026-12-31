@@ -1,4 +1,4 @@
-//! What can be done with the door the player is at, in the game's own list at the bottom right: opening it takes a tap, and
+//! What can be done with the door or the light switch the player is at, in the game's own list at the bottom right: opening it takes a tap, and
 //! what changes it for good is held, with the ring of the game around the key.
 
 use crate::bridge::Bridge;
@@ -26,12 +26,14 @@ pub enum Line {
     KeepOpen(u8),
     KeepClosed(u8),
     TakeOff(u8),
+    /// The switch of the lights of this place.
+    Lights(u8),
 }
 
 impl Line {
     fn action(self) -> u32 {
         match self {
-            Line::Open(_) => TAPPED,
+            Line::Open(_) | Line::Lights(_) => TAPPED,
             Line::KeepOpen(_) | Line::KeepClosed(_) => HELD,
             Line::TakeOff(_) => HELD_LAST,
         }

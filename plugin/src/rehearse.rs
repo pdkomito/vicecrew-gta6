@@ -77,6 +77,19 @@ impl Mod {
                         }
                     }
                 }
+                // How the game has each of these doors now, by their numbers.
+                ["doors", ..] => for w in &words[1..] {
+                    let Ok(door) = u64::from_str_radix(w, 16) else { continue };
+                    let p = &self.p;
+                    p.log_line(&format!("rehearsal: door {w}: here {}, locked {}, closed {}, keypad {:?}", p.door_is_here(door), p.door_is_locked(door), p.door_is_closed(door),
+                        g.doors.iter().find(|d| d.id == door).map(|d| (d.open, d.faces_out))));
+                },
+                // And the lights of a place, by its number.
+                ["lamps", n] => {
+                    let place = n.parse::<usize>().unwrap_or(0).min(39);
+                    let now: Vec<String> = vicecrew_core::lamps::LAMPS[place].groups.iter().map(|x| format!("{:08X} is {:08X}, lit {:08X}", x.0, self.p.light_state(x.0), x.1)).collect();
+                    self.p.log_line(&format!("rehearsal: lamps of {place}, the gang wants them on {}: {now:?}", g.is_lit(place as u8)));
+                }
                 ["words"] => crate::probe::restart(),
                 ["heard"] => self.p.log_line(&format!("rehearsal: {} words", crate::probe::write())),
                 ["told"] => self.p.log_line(&format!("rehearsal: fields changed and microseconds: {:?}", crate::probe::told_so_far())),

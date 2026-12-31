@@ -11,6 +11,7 @@ const NOBODY: Id = [0, 0];
 pub enum Kind {
     Person = 1,
     Vehicle = 2,
+    Thing = 3,
 }
 
 /// The two ways of setting the destination of the player.
@@ -128,21 +129,44 @@ impl Bridge {
         v.retain(|h| self.model_of(*h) == model);
         v
     }
-    /// All the people or vehicles around the point. The game gives 60 at most.
+    /// All of a kind around the point. The game gives 256 at most: of the things it is all of them, because a room has many.
     pub fn everything(&self, kind: Kind, p: V3, radius: f32) -> Vec<Id> {
         let item_of = match kind {
             Kind::Person => 0xBF98_232B_C004_EAAC,
             Kind::Vehicle => 0xE8C8_E64C_1A87_3751,
+            Kind::Thing => 0xAFE3_1A23_E7FE_CC6D,
         };
         let Some(set) = self.invoke(0xCCDF_F9A5_5E50_E9F7, a().b(true)).map(|c| c[0] as i32) else { return Vec::new() };
         let n = self.invoke(0xF9AC_E1E1_A64A_83B4, a().v3(p).f(radius).i32(set).i32(kind as i32)).map_or(0, |c| c[0] as i32);
         let mut found = Vec::new();
-        for i in 0..n.clamp(0, 60) {
+        for i in 0..n.clamp(0, if matches!(kind, Kind::Thing) { 256 } else { 60 }) {
             let item = self.invoke(0xF054_89ED_D8A5_D1D3, a().i32(i).i32(set)).map(|c| c[0] as i32);
             found.extend(item.and_then(|item| self.invoke(item_of, a().i32(item))).and_then(id));
         }
         self.invoke(0xEFAB_646D_8ED4_3960, a().i32(set));
         found
+    }
+
+    // What the game has at a place -------------------------------------------------------------------------------------
+
+    /// The things of the map of this model, inside this ball, stop being there until told otherwise. Not the ones made by
+    /// scripts: the furniture of the gang has some of the same models. Asking twice for the same does nothing.
+    pub fn hide_things(&self, model: u64, at: V3, radius: f32, hidden: bool) {
+        let which = if hidden { 0x6555_4E82_2EC9_F6F5 } else { 0x8909_DEC5_C0C7_567A };
+        self.invoke(which, a().v3(at).f(radius).u64(model).b(hidden));
+    }
+    pub fn is_interior_ready(&self, interior: i32) -> bool {
+        interior != 0 && yes(self.invoke(0x2BA2_4037_6BEA_9F2D, a().i32(interior)))
+    }
+    /// A set of things of an interior, which the game turns on and off together.
+    pub fn is_set_on(&self, interior: i32, set: u32) -> bool {
+        yes(self.invoke(0xEDA0_A7BD_CD7E_F35D, a().i32(interior).u32(set)))
+    }
+    pub fn turn_set(&self, interior: i32, set: u32, on: bool) {
+        match on {
+            true => self.invoke(0xEE31_28C6_E8B2_F554, a().i32(interior).u32(set).i32(0).b(true)),
+            false => self.invoke(0xF85A_E000_CC47_E5D3, a().i32(interior).u32(set).b(true)),
+        };
     }
 
     // People -----------------------------------------------------------------------------------------------------------
@@ -239,6 +263,11 @@ impl Bridge {
     pub fn erase_person(&self, h: Id) {
         let mut h = h;
         self.invoke(0x42E6_5B68_B32C_7387, a().pointer(&mut h));
+    }
+    /// Someone of the game leaves it. In the same frame, or the game takes them back.
+    pub fn take_out(&self, h: Id) {
+        self.invoke(0xF7D1_A791_23E6_3D77, a().id(h).b(true).b(true));
+        self.erase_person(h);
     }
     pub fn stop_task(&self, h: Id) {
         self.invoke(0xE950_0D32_1E10_C3ED, a().id(h).b(false).b(false));

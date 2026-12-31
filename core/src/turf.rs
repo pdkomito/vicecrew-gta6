@@ -10,7 +10,7 @@ use std::sync::OnceLock;
 /// Meters from the point of the game where a guard still counts: farther ones are of the place next door.
 const SAME_PLACE: f32 = 50.0;
 /// Meters around the shape of the game that still count: the sidewalk, and who guards the door.
-const AROUND: f32 = 10.0;
+pub const AROUND: f32 = 10.0;
 /// Beyond this many meters the way to the shape does not have to be exact.
 const FAR: f32 = 80.0;
 /// Meters beyond the last guard, and the smallest and the largest radius.
@@ -105,12 +105,23 @@ pub fn of_hq(g: &Gang) -> Option<Area> {
     g.hq.map(|h| of_place(h.place))
 }
 
-/// Inside the headquarters or any other place of the gang.
-pub fn is_ours(g: &Gang, p: [f32; 3]) -> bool {
-    of_hq(g).is_some_and(|a| a.holds(p)) || (0..PLACES.len()).any(|i| g.owners[i] == OURS && of_place(i as u8).holds(p))
+/// The place of the gang on whose ground something is.
+pub fn at(g: &Gang, p: [f32; 3]) -> Option<usize> {
+    (0..PLACES.len()).find(|i| g.owners[*i] == OURS && of_place(*i as u8).holds(p))
 }
 
-/// What of the headquarters is outside its ground has to be placed again. The names of what was taken back.
+/// The place of the gang whose rooms someone is in. The game tells which room it is, and 0 on the street.
+pub fn rooms(g: &Gang, p: [f32; 3], room: i32) -> Option<usize> {
+    at(g, p).filter(|_| room != 0)
+}
+
+/// Inside the headquarters or any other place of the gang.
+pub fn is_ours(g: &Gang, p: [f32; 3]) -> bool {
+    of_hq(g).is_some_and(|a| a.holds(p)) || at(g, p).is_some()
+}
+
+/// What of the headquarters is outside its ground has to be placed again, and no keypad stays on a door that is not of the
+/// gang. The names of what was taken back.
 pub fn tidy(g: &mut Gang) -> Vec<&'static str> {
     let area = of_hq(g);
     let out = |s: &Option<Spot>| s.is_some_and(|s| !area.is_some_and(|a| a.holds([s.x, s.y, s.z])));
@@ -130,8 +141,12 @@ pub fn tidy(g: &mut Gang) -> Vec<&'static str> {
             taken.push(name);
         }
     }
-    let had = g.doors.len();
-    g.doors.retain(|d| area.is_some_and(|a| a.holds(d.pos)));
+    let doors = std::mem::take(&mut g.doors);
+    let had = doors.len();
+    g.doors = doors.into_iter().filter(|d| is_ours(g, d.pos)).collect();
+    // One that was written twice: the first is the one that worked.
+    let mut seen = Vec::new();
+    g.doors.retain(|d| !seen.contains(&d.id) && { seen.push(d.id); true });
     if g.doors.len() < had {
         taken.push("keypad");
     }
@@ -200,7 +215,23 @@ mod tests {
         assert_eq!(tidy(&mut g), ["drums", "keypad"]);
         assert!(g.spot(Thing::Drums).is_none() && g.spot(Thing::Bench(0)).is_some() && g.doors.len() == 1);
         assert!(tidy(&mut g).is_empty());
+        // The same door does not take a second keypad, and one written twice is only one.
+        let (first, mut again) = (g.doors[0].clone(), g.doors[0].clone());
+        (again.open, again.by) = (true, 9);
+        assert!(!g.fit(again.clone()) && g.doors == [first.clone()]);
+        g.doors.push(again);
+        assert_eq!(tidy(&mut g), ["keypad"]);
+        assert_eq!(g.doors, [first]);
         assert!(is_ours(&g, c) && !is_ours(&g, [c[0] + 84.0, c[1], c[2]]));
         assert!(!is_ours(&g, of_place(3).center), "of another gang");
+    }
+
+    #[test]
+    fn a_door_that_slides_up_is_known_wherever_it_stopped() {
+        use crate::ways::{at, under, Way};
+        let up = |z: f32| [-1433.91, -1348.40, 3.01 + z];
+        assert!(matches!(at(up(0.0)), Some(Way::Street(Some(_)))) && at(up(3.2)).is_none());
+        assert_eq!((under(up(0.0)), under(up(3.2))), (at(up(0.0)), at(up(0.0))));
+        assert_eq!((under(up(6.0)), under(up(-1.0))), (None, None));
     }
 }

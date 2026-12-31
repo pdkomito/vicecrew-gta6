@@ -11,6 +11,8 @@ use vicecrew::game::Mod;
 use vicecrew::glass::Route;
 use vicecrew::keys::Pad;
 use vicecrew_core::atlas::{Pin, GROUNDS, NAMES, PINS};
+use vicecrew_core::clutter::CLUTTER;
+use vicecrew_core::lamps::LAMPS;
 use vicecrew_core::data::*;
 use vicecrew_core::gang::*;
 use vicecrew_core::menu::{Act, Screen};
@@ -56,6 +58,9 @@ struct Leaf {
     /// As the game makes it every time it loads the area, and as it is.
     was_locked: bool,
     locked: bool,
+    /// The same for the ones the game holds in place: they do not move, locked or not.
+    was_stuck: bool,
+    stuck: bool,
     /// How open it is, how open it should be, and until when the game leaves it like that.
     open: f32,
     wants: f32,
@@ -64,6 +69,11 @@ struct Leaf {
     walls: [f32; 2],
     /// Somebody told it something.
     touched: bool,
+    /// The game has it wide open, until somebody tells it something.
+    was_open: bool,
+    stays_open: bool,
+    /// The frame in which the game makes a door of it: before that, it is a thing like any other.
+    real_at: i32,
 }
 impl Leaf {
     /// Along the leaf from the hinge, and out of it to the side it faces.
@@ -165,6 +175,17 @@ enum Task {
     Flee,
 }
 
+/// A thing the map has at a place.
+#[derive(Clone, Debug)]
+struct Belonging {
+    id: u64,
+    model: u64,
+    pos: V3,
+    gone: bool,
+}
+/// The number of the first of them.
+const BELONGINGS: u64 = 3_000_000;
+
 #[derive(Clone, Debug)]
 struct Person {
     id: u64,
@@ -200,6 +221,8 @@ struct Person {
     lets_by: bool,
     /// Asked for by the mod, and not of the streets.
     of_mod: bool,
+    /// The frame in which the mod made someone of the streets its own: only in that one they can be taken out for good.
+    marked: i32,
     /// Just made, and not shown yet.
     hidden: bool,
     guns: Vec<u32>,
@@ -492,6 +515,8 @@ struct Game {
     explored: HashSet<usize>,
     /// In order, so that the same seed always makes the same mess.
     official: BTreeMap<usize, Official>,
+    /// The places whose icon is in the space that was of another one's.
+    moved: HashMap<usize, usize>,
     /// The figures of the game that give way to another.
     swaps: HashMap<u32, u32>,
     /// The functions of the game with one of the mod in front of them.
@@ -582,6 +607,14 @@ struct Game {
     faces: Vec<[[f32; 2]; 2]>,
     /// Boxes in the way, from one corner to the other, and what a ray that sees them is told: the map, a vehicle or a thing.
     boxes: Vec<(V3, V3, u64)>,
+    /// The interior of a place: its middle, how far it goes and its number this time. And what the game has in it, with the
+    /// sets that are on and the rules about what is hidden.
+    home: Option<(V3, f32, i32)>,
+    belongings: Vec<Belonging>,
+    /// The groups of lights in the memory of the game, with the state of each.
+    lamps: BTreeMap<u32, u32>,
+    sets: BTreeMap<u32, bool>,
+    rules: Vec<(u64, V3, f32)>,
     /// Where the camera looks, when that is not where the player does.
     gaze: Option<f32>,
     tilt: f32,
@@ -666,6 +699,11 @@ struct Game {
     /// VISE says one frame later where the highlight went, and what it said in the frame before.
     says_late: bool,
     known_before: u32,
+    /// With more apps than places the home screen has two pages, and ViceCrew is alone on the second. The one that shows, and
+    /// when VISE says where the highlight went after the page turned.
+    pages: u32,
+    page: u32,
+    known_at: i32,
     /// How many times the mod pressed the button of the phone for the player.
     phone_asked: usize,
     /// How many times the phone filled its home screen, and the game's apps opened from it.
@@ -813,6 +851,9 @@ impl Game {
     fn interior_at(&self, v: V3) -> i32 {
         let covers = |c: &&Room| (v[0] - c.2[0]).hypot(v[1] - c.2[1]) < c.3 && (v[2] - c.2[2]).abs() < 3.0;
         let from_here = self.player.is_some_and(|p| distance(p, v) < 11.0);
+        if let Some((_, _, home)) = self.home.filter(|x| distance(x.0, v) < x.1) {
+            return home;
+        }
         match self.rooms.iter().find(covers) {
             // The garage, once loaded again, has another number.
             Some((555, ..)) if self.interior == 556 => 556,
@@ -843,7 +884,24 @@ impl Game {
     fn open_phone(&mut self, icon: u32) {
         self.phone = true;
         self.fills += 1;
+        self.page = (self.pages > 1 && icon == APP) as u32;
         self.move_to(icon);
+    }
+    /// The icons of the page that shows.
+    fn icons_here(&self) -> i32 {
+        if self.page > 0 { 1 } else { ICONS }
+    }
+    fn icon(&self, slot: i32) -> u32 {
+        match (self.pages > 1, self.page) { (true, 1) => APP, (true, _) if slot == 14 => OTHER + 14, _ => icon_at(slot) }
+    }
+    fn slot(&self, icon: u32) -> i32 {
+        if self.pages > 1 && icon == APP { 0 } else { slot_of(icon) }
+    }
+    /// Down past the last row, or up from the first: VISE shows the other page, and takes a little to say where the highlight is.
+    fn turn_page(&mut self, down: bool) {
+        self.page = down as u32;
+        self.move_to(self.icon(if down { 0 } else { ICONS - 4 }));
+        (self.known, self.known_at) = (0, self.frame + 5);
     }
     /// The player opens it: the highlight is on the first icon, and VISE only knows it from the first arrow on.
     fn open_phone_anew(&mut self) {
@@ -932,6 +990,8 @@ impl Game {
                     v.pos
                 } else if let Some(d) = self.doors.iter().find(|d| d.id == a[0]) {
                     d.pos
+                } else if let Some(b) = self.belongings.iter().find(|b| b.id == a[0]) {
+                    b.pos
                 } else if a[0] >= PEOPLE {
                     self.person(a[0], "position").map(|o| o.pos).unwrap_or_default()
                 } else {
@@ -1055,6 +1115,8 @@ impl Game {
                     v.model
                 } else if let Some(d) = self.doors.iter().find(|d| d.id == a[0]) {
                     DOOR_MODEL + d.number
+                } else if let Some(b) = self.belongings.iter().find(|b| b.id == a[0]) {
+                    b.model
                 } else if a[0] >= PEOPLE {
                     self.person(a[0], "model").map_or(0, |o| o.model)
                 } else {
@@ -1206,6 +1268,13 @@ impl Game {
                 pending(2);
                 if let Some(o) = self.official.values_mut().find(|o| o.number == Some(a[0] as i32)) {
                     o.wears.retain(|m| *m != a[1] as u32);
+                }
+            }
+            0xF812_ADA3_8B08_B2CD => {
+                pending(3);
+                match self.official.values_mut().find(|o| o.number == Some(a[0] as i32)) {
+                    Some(o) if a[2] == 0 => o.figure = a[1] as u32,
+                    _ => self.errors.push(format!("figure {:08X} on icon {}", a[1], a[0])),
                 }
             }
             0xAD99_F2BE_BF0B_1BA8 => {
@@ -1544,6 +1613,9 @@ impl Game {
             self.phone_accept();
         }
         self.known_before = self.known;
+        if q == self.known_at && self.phone {
+            self.known = self.highlight;
+        }
         // Four icons in a row: up and down go four, left and right one, and nothing goes around.
         // With another window in front the game stands still, and hears neither the keys nor the pad.
         let arrows = KEYS.with_borrow(|t| std::array::from_fn(|i| self.in_front && (t[[TOP, BOTTOM, LEFT, RIGHT][i] as usize] || pad & 1 << i != 0)));
@@ -1562,9 +1634,14 @@ impl Game {
         }
         for (i, action, step) in [(0, 0x911C_B09E, -4), (1, 0x4403_F97F, 4), (2, 0xAD7F_CC5B, -1), (3, 0x65F9_EC5B, 1)] {
             let works = self.manner.arrows_leak || !off.contains(&action);
-            let to = slot_of(self.highlight) + step;
-            if self.phone && works && arrows[i] && !self.arrows[i] && (0..ICONS).contains(&to) {
-                self.move_to(icon_at(to));
+            let to = self.slot(self.highlight) + step;
+            if !(self.phone && works && arrows[i] && !self.arrows[i]) {
+                continue;
+            }
+            if (0..self.icons_here()).contains(&to) {
+                self.move_to(self.icon(to));
+            } else if self.pages > 1 && !self.lost && (step, self.page) == (4, 0) || (step, self.page) == (-4, 1) && !self.lost {
+                self.turn_page(step > 0);
             }
         }
         self.arrows = arrows;
@@ -1606,7 +1683,7 @@ impl Game {
         let outfit = 0x0F17_0000 + self.outfits_made % 7;
         self.people.push(Person {
             outfit, born: self.frame, tough: 0, nature: 0, ways: Default::default(), told: 0, said: vec![], voice: 0, ground: None, style: 0,
-            id, model, pos, heading, health: 200, whole: 200, side: if of_mod { self.birth_side } else { 0x02B8_FA80 }, grouped: false, gesture: false, leaves: false, up_at: i32::MAX, seat: None, calm: false, surrendered: false, holds_fire: false, arrests: false, aims: false, brawls: false, leaves_car: true, far: 2.5, lets_by: false, of_mod, hidden: of_mod, guns: vec![], task: Task::Still, interior: 0,
+            id, model, pos, heading, health: 200, whole: 200, side: if of_mod { self.birth_side } else { 0x02B8_FA80 }, grouped: false, gesture: false, leaves: false, up_at: i32::MAX, seat: None, calm: false, surrendered: false, holds_fire: false, arrests: false, aims: false, brawls: false, leaves_car: true, far: 2.5, lets_by: false, of_mod, marked: -1, hidden: of_mod, guns: vec![], task: Task::Still, interior: 0,
         });
         id
     }
@@ -1652,7 +1729,8 @@ impl Game {
                 o.times += 1;
                 let own = FACTIONS.get(PLACES[i].owner as usize).map_or(LOCALS_SPRITE, |f| f.sprite);
                 (o.figure, o.wears) = (self.swaps.get(&own).copied().unwrap_or(own), vec![OF_THE_STORY]);
-                o.number = shows.then_some((i as i32) << 8 | 1 + o.times % 0x7E);
+                let space = self.moved.get(&i).copied().unwrap_or(i);
+                o.number = shows.then_some((space as i32) << 8 | 1 + o.times % 0x7E);
             }
         }
         if self.official.values().all(|o| o.number.is_none()) {
@@ -1671,14 +1749,17 @@ impl Game {
         put(KINDS + 0x40 + 0x28, &(BASE + 0x42_7C50).to_le_bytes());
         (0..ROOM).for_each(|n| put(STATES + n * 4, &0x8000_0000u32.to_le_bytes()));
         for (i, o) in &self.official {
-            let (Some(number), here) = (o.number, BLIPS + i * 0x150) else { continue };
+            let Some(number) = o.number else { continue };
+            let space = number as usize >> 8;
+            let here = BLIPS + space * 0x150;
             let front = PINS[*i] == Pin::Front;
-            put(STATES + i * 4, &((number as u32) << 24 | 0xFF_FFFF).to_le_bytes());
+            put(STATES + space * 4, &((number as u32) << 24 | 0xFF_FFFF).to_le_bytes());
             put(here + 0x44, &(o.wears.len() as u32).to_le_bytes());
             put(here + 0x48, &at(LISTS + i * 0x40));
             o.wears.iter().enumerate().for_each(|(n, m)| put(LISTS + i * 0x40 + n * 4, &m.to_le_bytes()));
             put(here + 0x88, &if front { 0xF41D_8A37u32 } else { 0x50A1_2A3A }.to_le_bytes());
             put(here + 0xB0, &at(SPOTS + i * 0x40));
+            put(here + 0x100, &o.figure.to_le_bytes());
             put(here + 0x140, &number.to_le_bytes());
             put(SPOTS + i * 0x40, &at(KINDS + if front { 0x40 } else { 0 }));
             // In the middle of the ground, from one side to the other, or by the shop.
@@ -1762,7 +1843,41 @@ impl Game {
                 }
             }
             0xD742_B065_B526_9106 => {}
-            0x805B_FB35_0036_9134 => r[0] = self.person(a[0], "is visible").is_some_and(|x| !x.hidden) as u64,
+            0x805B_FB35_0036_9134 => {
+                r[0] = match self.belongings.iter().find(|b| b.id == a[0]) {
+                    Some(b) => !b.gone,
+                    None => self.person(a[0], "is visible").is_some_and(|x| !x.hidden),
+                } as u64
+            }
+            // A rule the game already has does nothing, even with the things there again.
+            0x6555_4E82_2EC9_F6F5 | 0x8909_DEC5_C0C7_567A => {
+                let rule = (a[3], v3(a[0], a[1]), f(2));
+                let hides = h == 0x6555_4E82_2EC9_F6F5;
+                if hides != self.rules.contains(&rule) {
+                    match hides {
+                        true => self.rules.push(rule),
+                        false => self.rules.retain(|x| *x != rule),
+                    }
+                    self.belongings.iter_mut().filter(|b| b.model == rule.0 && distance(b.pos, rule.1) <= rule.2).for_each(|b| b.gone = hides);
+                }
+            }
+            0xC15A_CC90_F5FD_6D94 => r[0] = self.lamps.get(&(a[0] as u32)).map_or(0x922E_DF8C, |s| *s) as u64,
+            0xD8D8_6CF6_ABAE_9BD1 | 0xC463_19F1_8F5A_A1F3 => {
+                let state = if h == 0xC463_19F1_8F5A_A1F3 { OF_THE_HOURS } else { a[1] as u32 };
+                match self.lamps.get_mut(&(a[0] as u32)) {
+                    Some(s) => *s = state,
+                    None => self.errors.push(format!("lights that are not there: {:08X}", a[0])),
+                }
+            }
+            0x2BA2_4037_6BEA_9F2D => r[0] = self.home.is_some_and(|x| x.2 == a[0] as i32) as u64,
+            0xEDA0_A7BD_CD7E_F35D => r[0] = self.sets.get(&(a[1] as u32)).is_some_and(|on| *on) as u64,
+            0xEE31_28C6_E8B2_F554 | 0xF85A_E000_CC47_E5D3 => {
+                if !self.home.is_some_and(|x| x.2 == a[0] as i32) {
+                    self.errors.push("a set of an interior that is not there".into());
+                }
+                self.sets.insert(a[1] as u32, h == 0xEE31_28C6_E8B2_F554);
+            }
+
             0xD225_B15A_307E_896E => r[0] = (a[0] == PLAYER || self.people.iter().any(|x| x.id == a[0])) as u64,
             0x2AD2_42DA_5633_87A9 => r[0] = self.person(a[0], "is arresting").is_some_and(|x| x.arrests) as u64,
             0x9959_D871_B7A6_0E03 => r[0] = self.person(a[0], "in combat").is_some_and(|x| x.task == Task::Fight(a[2]) || a[2] == 0 && matches!(x.task, Task::Fight(_))) as u64,
@@ -1774,6 +1889,7 @@ impl Game {
             0xB24B_442E_EC7E_6F09 => {
                 r[0] = match self.objects.iter().find(|o| o.id == a[0]) {
                     Some(o) => !o.of_street,
+                    None if self.belongings.iter().any(|b| b.id == a[0]) => false,
                     None => self.person(a[0], "whose it is").is_some_and(|x| x.of_mod),
                 } as u64
             }
@@ -1783,6 +1899,7 @@ impl Game {
                 let all: Vec<(u64, V3)> = match a[4] {
                     1 => self.people.iter().map(|x| (x.id, x.pos)).chain(self.player.map(|p| (PLAYER, p))).collect(),
                     2 => self.vehicles.iter().map(|x| (x.id, x.pos)).collect(),
+                    3 => self.belongings.iter().map(|x| (x.id, x.pos)).chain(self.doors.iter().filter(|d| d.here_at.is_some()).map(|d| (d.id, d.pos))).collect(),
                     _ => {
                         self.errors.push("search of another kind".into());
                         vec![]
@@ -1792,7 +1909,7 @@ impl Game {
                 r[0] = self.around.len() as u64;
             }
             0xF054_89ED_D8A5_D1D3 => r[0] = a[0] + 50,
-            0xBF98_232B_C004_EAAC | 0xE8C8_E64C_1A87_3751 => r[0] = self.around[a[0] as usize - 50],
+            0xBF98_232B_C004_EAAC | 0xE8C8_E64C_1A87_3751 | 0xAFE3_1A23_E7FE_CC6D => r[0] = self.around[a[0] as usize - 50],
             0xEFAB_646D_8ED4_3960 => self.around.clear(),
             0x5649_5345_5045_4431 | 0x5649_5345_4352_5631 => {
                 let vehicle = h == 0x5649_5345_4352_5631;
@@ -1890,16 +2007,18 @@ impl Game {
                 None if a[0] == 0 => {}
                 None => self.errors.push("shows a camera that does not exist".into()),
             },
-            0xB462_B7D1_CCF5_FD3E => r[0] = self.doors.iter().any(|d| d.id == a[0]) as u64,
+            0xB462_B7D1_CCF5_FD3E => r[0] = self.doors.iter().any(|d| d.id == a[0] && self.frame >= d.real_at) as u64,
             0x00D3_1BCE_4663_9701 => r[0] = self.doors.iter().find(|d| d.id == a[0]).map_or(0, |d| d.number),
-            0xCFE5_547D_5366_60B1 => r[0] = self.door(a[0], "area").is_some() as u64,
+            0x03F7_02CB_2068_322B => r[0] = self.door(a[0], "area").is_some() as u64,
+            0xB6A9_7E8E_E814_A32A => r[0] = self.door(a[0], "hold").is_some_and(|d| d.stuck) as u64,
             0x3ADE_A79D_DF95_AD81 => r[0] = self.door(a[0], "lock").is_some_and(|d| d.locked) as u64,
             0xEEBA_5EB6_3ACE_1175 => r[0] = self.door(a[0], "opening").is_some_and(|d| d.open < 0.01) as u64,
             0x3952_69F1_9E3F_424E => {
-                let mut bad = (a[1], a[2], a[4]) != (1, 1, 0) || a[3] > 1;
+                const STUCK: u64 = 0x20_0000;
+                let mut bad = (a[1], a[2], a[4]) != (1, STUCK | 1, 0) || a[3] & !(STUCK | 1) != 0;
                 if let Some(d) = self.door(a[0], "locked") {
-                    bad |= a[3] == 1 && d.open >= 0.01;
-                    (d.locked, d.touched) = (a[3] == 1, true);
+                    bad |= a[3] != 0 && d.open >= 0.01;
+                    (d.locked, d.stuck, d.touched) = (a[3] & 1 != 0, a[3] & STUCK != 0, true);
                 }
                 if bad {
                     self.errors.push(format!("locked a door that is open, or another way: {:?}", &a[..5]));
@@ -1910,8 +2029,8 @@ impl Game {
                 if ![0.0, 1.0].contains(&f(1)) || (a[2], a[3]) != (0, 2) {
                     self.errors.push(format!("moved a door another way: {:?}", &a[..4]));
                 }
-                if let Some(d) = self.door(a[0], "moved").filter(|d| !d.locked) {
-                    (d.wants, d.until, d.touched) = (f(1), q + 150, true);
+                if let Some(d) = self.door(a[0], "moved").filter(|d| !d.locked && !d.stuck) {
+                    (d.wants, d.until, d.touched, d.stays_open) = (f(1), q + 150, true, false);
                 }
             }
             0x2FAB_5818_2347_222A => {
@@ -1927,8 +2046,12 @@ impl Game {
             }
             0x37B2_7ED0_E86B_4B03 | 0xE261_8458_F208_96D4 | 0xF7D1_A791_23E6_3D77 | 0xFE1F_80AD_8D9C_CCDA => {
                 if !self.vehicles.iter().any(|v| v.id == a[0]) {
+                    let q = self.frame;
                     if let Some(x) = self.person(a[0], "taking care of someone") {
                         x.hidden &= h != 0x37B2_7ED0_E86B_4B03;
+                        if h == 0xF7D1_A791_23E6_3D77 {
+                            x.marked = q;
+                        }
                     }
                 }
             }
@@ -2253,7 +2376,7 @@ impl Game {
                     o.vanishes_at = q + 2;
                     return true;
                 }
-                match self.person(id, "erase").map(|x| x.of_mod) {
+                match self.person(id, "erase").map(|x| x.of_mod || x.marked == q) {
                     Some(true) => self.take_away(id),
                     Some(false) => self.errors.push("erased someone of the streets".into()),
                     None => {}
@@ -2703,11 +2826,12 @@ impl Game {
                 continue;
             }
             if d.here_at.is_none() {
-                (d.here_at, d.locked, d.open, d.wants) = (Some(q + 10), d.was_locked, 0.0, 0.0);
+                (d.here_at, d.locked, d.stuck, d.open, d.wants) = (Some(q + 10), d.was_locked, d.was_stuck, 0.0, 0.0);
+                (d.stays_open, d.open) = (d.was_open, d.was_open as i32 as f32);
                 d.id += 1;
             }
             if q >= d.until {
-                d.wants = 0.0;
+                d.wants = d.stays_open as i32 as f32;
             }
             // Nobody pushes a garage, and a common door that is not locked opens for who walks into it.
             if !d.locked && d.width.abs() < 2.2 && people.iter().any(|p| distance(*p, d.middle()) < 0.7) {
@@ -2861,7 +2985,7 @@ extern "C" fn home_screen(ctx: *mut c_void, s: *mut HomeScreen) -> i32 {
     let is_open = game.phone && !game.lost;
     (s.is_open, s.fills) = (is_open as u32, game.fills);
     let known = if game.says_late { game.known_before } else { game.known };
-    (s.tile, s.slot) = if is_open && known != 0 { (known, slot_of(known)) } else { (0, -1) };
+    (s.tile, s.slot) = if is_open && known != 0 { (known, game.slot(known)) } else { (0, -1) };
     0
 }
 extern "C" fn opened(ctx: *mut c_void, n: *mut i32) -> i32 { unsafe { *n = (j(ctx).phone && !j(ctx).lost) as i32 }; 0 }
@@ -2870,10 +2994,18 @@ extern "C" fn icons_of_home(ctx: *mut c_void, g: *mut PhoneGrid) -> i32 {
     if !game.phone || game.lost {
         return 7;
     }
-    g.count = ICONS as u32;
-    for (i, t) in g.tiles[..ICONS as usize].iter_mut().enumerate() {
-        t.app = icon_at(i as i32);
+    g.count = game.icons_here() as u32;
+    for (i, t) in g.tiles[..g.count as usize].iter_mut().enumerate() {
+        t.app = game.icon(i as i32);
     }
+    0
+}
+extern "C" fn pages_of_home(ctx: *mut c_void, s: *mut PhonePage) -> i32 {
+    let (s, game) = (unsafe { &mut *s }, j(ctx));
+    if !game.phone || game.lost {
+        return 7;
+    }
+    (s.page, s.pages) = (game.page, game.pages);
     0
 }
 extern "C" fn glass(_: *mut c_void, x: *mut f32, y: *mut f32, w: *mut f32, h: *mut f32) -> i32 {
@@ -3128,7 +3260,7 @@ fn ui_table(t: &mut UiTable) -> bool {
         (PHONE_SCREEN_RECT, glass as *const () as usize), (PHONE_APP_POLL, app_poll as *const () as usize), (SAVE_DATA_GET, save_get as *const () as usize),
         (SAVE_DATA_SET, save_set as *const () as usize), (TEXT_OVERRIDE, overrides_text as *const () as usize), (TEXT_CLEAR, restores_text as *const () as usize),
         (PHONE_SELECT_POLL, held_back as *const () as usize), (PICTURE_RGBA, image as *const () as usize), (PHONE_OVERLAY_SET, about as *const () as usize),
-        (PHONE_SCREEN_STATE, home_screen as *const () as usize), (PHONE_GRID_SNAPSHOT, icons_of_home as *const () as usize),
+        (PHONE_SCREEN_STATE, home_screen as *const () as usize), (PHONE_GRID_SNAPSHOT, icons_of_home as *const () as usize), (PHONE_HOME_APPS, pages_of_home as *const () as usize),
         (PHONE_SELECT_WATCH, lock as *const () as usize), (PHONE_APP_DOT, point as *const () as usize),
         (MAP_SPRITE_ADD, map_figure as *const () as usize), (MAP_SPRITE_SWAP, map_swap as *const () as usize), (MAP_STYLE_ADD, map_style as *const () as usize), (TEXT_KEY, text_key as *const () as usize),
         (PHONE_CONTACT_ADD, contact_add as *const () as usize), (PHONE_CONTACT_REMOVE, contact_remove as *const () as usize), (MISSION_FLAG_GET, mission_flag as *const () as usize),
@@ -3201,13 +3333,13 @@ impl Session {
             frame: 0, player: None, heading: 0.4, interior: 0, minutes: 600, objects: vec![], incoming: vec![], next: 100, erased_count: vec![], lacks: vec![], people: vec![], sites: vec![], vehicles: vec![], doors: vec![], stopped_by: None, lines: [0; 2], camera: None, no_body: false, in_hand_now: 0, numbers: 0, held_by: None, prompt_down: false, holds: None, silent_rings: false, character: JASON, shocks: vec![], stunned_until: 0, births: vec![], birth_lag: 15, birth_side: 0x02B8_FA80,
             refuse_people: false, vehicles_made: 0, models: HashMap::new(), around: vec![], player_health: 200, player_car: None, aimed: None, player_shoots: false,
             aims: false, faced: None, faced_by: FACED, options: vec![], drops_options: false, no_way: false, car_turn: 0.0, leaning: vec![], clothes: vec![], outfits_made: 0,
-            player_guns: vec![], no_room_for_guns: false, damage: [0; 2], no_floor: false, mute: vec![], asked_floor: 0, gives_up: false, solids: vec![], gates: false, walls: vec![], faces: vec![], boxes: vec![], gaze: None, tilt: 0.3, gazes: vec![], emptied: vec![], look: false, mission: false, objectives: vec![], subtitles: vec![],
+            player_guns: vec![], no_room_for_guns: false, damage: [0; 2], no_floor: false, mute: vec![], asked_floor: 0, gives_up: false, solids: vec![], gates: false, walls: vec![], faces: vec![], boxes: vec![], home: None, belongings: vec![], lamps: BTreeMap::new(), sets: BTreeMap::new(), rules: vec![], gaze: None, tilt: 0.3, gazes: vec![], emptied: vec![], look: false, mission: false, objectives: vec![], subtitles: vec![],
             roads: vec![], long_gestures: false, no_pad: vec![], no_group: false, no_leader: false, off_the_map: vec![], no_colors: false, refused: 0, group_reach: 20.0, wanted: false, called_off: 0, group_walks: true, sat: 0, destination: None, takes_destination: [true; 2],
             pictures: HashMap::new(), other_pictures: 0, drawn: vec![], drawn_before: vec![],
             contacts: HashMap::new(), no_contacts: false, messages: vec![], answers: vec![], chosen: None, rings: vec![],
             wallet: 200_000, bank: 0, debits: vec![], no_buckme: false, bills: vec![], refuse_bill: false, refuse_objects: false, lag: 7, dots: vec![], icons: vec![], on_map: [0; 3], map_refuses: 0, images: HashMap::new(), contents: HashMap::new(),
             worst_loose: 0, saves: HashMap::new(), failed_name: "", generation: 1, present: 0, phone: false, launched: false, app: 0,
-            highlight: APP, known: APP, selectable: true, lost: false, says_late: false, known_before: APP, phone_asked: 0, fills: 0, others_opened: 0, off: vec![], arrows: [false; 4],
+            highlight: APP, known: APP, selectable: true, lost: false, says_late: false, known_before: APP, pages: 1, page: 0, known_at: 0, phone_asked: 0, fills: 0, others_opened: 0, off: vec![], arrows: [false; 4],
             point: false, about: 0, locks: HashMap::new(), events: vec![], log_text: vec![], disabled: 0, errors: vec![],
             alone: vec![], heard: [false; 3], crouching: false, crouches: 0,
             manner: Style { no_object: false, model: PHONE_MODEL, lowers: 1, lock_leaks: false, lookup: 0, other_thing: false, arrives: 0, screen: MOD_SCREEN, arrows_leak: false, families: 7 },
@@ -3215,7 +3347,7 @@ impl Session {
             rooms: vec![(555, 0x6F88_FAD2_9161_0126, GARAGE, 11.0)],
             hand: None, order: 0, draws: vec![], draws_before: vec![], target: 0, panel: None, in_panel: vec![], placed: 0, deliveries: 0,
             worst_deliveries: 0, all_deliveries: 0, other_images: 0, back_on_pad: 0, taps: vec![], in_front: true,
-            texts: [(SHOWER, "Shower".to_string())].into(), overridden: HashMap::new(), hidden: HashSet::new(), explored: HashSet::new(), official: BTreeMap::new(), swaps: HashMap::new(), hooks: HashMap::new(), held_back: HashMap::new(), leaving: false, back_key: BACK,
+            texts: [(SHOWER, "Shower".to_string())].into(), overridden: HashMap::new(), hidden: HashSet::new(), explored: HashSet::new(), official: BTreeMap::new(), moved: HashMap::new(), swaps: HashMap::new(), hooks: HashMap::new(), held_back: HashMap::new(), leaving: false, back_key: BACK,
             before: [false; 2], back_at: vec![], open_at: vec![],
         });
         GAME.set(&mut *game);
@@ -5787,38 +5919,205 @@ fn the_stash_shows_the_pictures_of_the_game_and_gives_them_back() {
 }
 
 #[test]
-fn the_games_guards_take_the_side_of_the_gang_only_at_its_places() {
-    let (ours, theirs) = (for_sale(), of_a_gang());
-    let mut p = Session::at(ours);
-    let mut guards = Vec::new();
-    for place in [ours, theirs] {
-        let h = p.game.add_person(FACTIONS[0].models[0], near(place, 10.0, 0.0), 0.0, false);
-        p.game.people.iter_mut().filter(|x| x.id == h).for_each(|x| x.side = GUARD_SIDE);
-        guards.push(h);
-    }
-    let passer_by = p.game.add_person(1234, near(ours, 5.0, 0.0), 0.0, false);
-    // One is already in a fight with the player; the other goes on with what they were doing.
-    let angry = p.game.add_person(FACTIONS[0].models[0], near(ours, 0.0, 12.0), 0.0, false);
-    p.game.people.iter_mut().filter(|x| x.id == angry).for_each(|x| (x.side, x.task) = (GUARD_SIDE, Task::Fight(PLAYER)));
-    p.game.people.iter_mut().filter(|x| x.id == guards[0]).for_each(|x| x.task = Task::Gesture(7));
+fn the_games_guards_take_the_side_of_a_partner_only_at_its_places() {
+    let theirs = of_a_gang();
+    let mut p = Session::at(for_sale());
+    p.go(near(theirs, 5.0, 0.0), 0);
+    let guard = |p: &mut Session, dx: f32, dy: f32, task: Task| {
+        let h = p.game.add_person(FACTIONS[0].models[0], near(theirs, dx, dy), 0.0, false);
+        p.game.people.iter_mut().filter(|x| x.id == h).for_each(|x| (x.side, x.task) = (GUARD_SIDE, task));
+        h
+    };
+    // One goes on with what they were doing; the other is already in a fight with the player.
+    let quiet = guard(&mut p, 10.0, 0.0, Task::Gesture(7));
+    let passer_by = p.game.add_person(1234, near(theirs, 5.0, 3.0), 0.0, false);
+    p.seconds(2.0);
+    let side = |p: &Session, h: u64| p.game.people.iter().find(|x| x.id == h).map(|x| (x.side == PLAYER_SIDE, x.calm)).unwrap();
+    assert_eq!(side(&p, quiet), (false, false));
+    p.g_mut().partners[0] = true;
+    let angry = guard(&mut p, 0.0, 12.0, Task::Fight(PLAYER));
     p.seconds(2.0);
     let task = |p: &Session, h: u64| p.game.people.iter().find(|x| x.id == h).unwrap().task;
-    assert_eq!((task(&p, angry), task(&p, guards[0])), (Task::Still, Task::Gesture(7)));
-    let side = |p: &Session, h: u64| p.game.people.iter().find(|x| x.id == h).map(|x| (x.side == PLAYER_SIDE, x.calm)).unwrap();
-    assert_eq!((side(&p, guards[0]), side(&p, passer_by)), ((true, true), (false, false)));
-    p.go(near(theirs, 5.0, 0.0), 0);
-    p.seconds(2.0);
-    assert_eq!(side(&p, guards[1]), (false, false));
-    // A partner's place counts as one of the gang's.
-    p.g_mut().partners[0] = true;
-    p.seconds(2.0);
-    assert_eq!(side(&p, guards[1]), (true, true));
+    assert_eq!((task(&p, angry), task(&p, quiet)), (Task::Still, Task::Gesture(7)));
+    assert_eq!((side(&p, quiet), side(&p, angry), side(&p, passer_by)), ((true, true), (true, true), (false, false)));
     // The partnership is over: they are as the game had them, long after the change.
     p.seconds(15.0);
     p.g_mut().partners[0] = false;
     p.seconds(2.0);
     let of_the_game = |p: &Session, h: u64| p.game.people.iter().find(|x| x.id == h).map(|x| (x.side, x.calm)).unwrap();
-    assert_eq!(of_the_game(&p, guards[1]), (GUARD_SIDE, false), "{:#?}", p.game.log_text);
+    assert_eq!(of_the_game(&p, quiet), (GUARD_SIDE, false), "{:#?}", p.game.log_text);
+    p.correct();
+}
+
+/// At a place of the gang nobody of the game stays: out of sight they are gone, and whoever the player sees walks out first.
+#[test]
+fn a_place_of_the_gang_is_emptied_of_the_people_of_the_game() {
+    let ours = for_sale();
+    let mut p = Session::at(ours);
+    let c = of_place(ours as u8).center;
+    let at = |dx: f32, dy: f32| [c[0] + dx, c[1] + dy, c[2] + 1.0];
+    let me = p.game.player.unwrap();
+    let ahead = |far: f32| { let (s, k) = p.game.heading.sin_cos(); [me[0] - s * far, me[1] + k * far, c[2] + 1.0] };
+    let (seen, unseen) = (ahead(6.0), ahead(-6.0));
+    assert!(of_place(ours as u8).holds(seen) && of_place(ours as u8).holds(unseen));
+    let mut add = |pos: V3, side: u32, task: Task| {
+        let h = p.game.add_person(1234, pos, 0.0, false);
+        p.game.people.iter_mut().filter(|x| x.id == h).for_each(|x| (x.side, x.task) = (side, task));
+        h
+    };
+    let before = add(seen, GUARD_SIDE, Task::Fight(PLAYER));
+    let behind = add(unseen, GUARD_SIDE, Task::Still);
+    let police = add(at(0.5, 0.5), POLICE, Task::Still);
+    let upstairs = add([c[0], c[1], c[2] + 40.0], 1, Task::Still);
+    let far = add([c[0] + of_place(ours as u8).radius + 3.0, c[1], c[2] + 1.0], GUARD_SIDE, Task::Still);
+    let is_here = |p: &Session, h: u64| p.game.people.iter().any(|x| x.id == h);
+    p.seconds(1.0);
+    assert!(is_here(&p, before) && !is_here(&p, behind), "{:#?}", p.game.log_text);
+    let x = p.game.people.iter().find(|x| x.id == before).unwrap();
+    assert!(x.side == PLAYER_SIDE && x.calm && matches!(x.task, Task::Walk(..)), "{x:?}");
+    p.seconds(16.0);
+    assert!(!is_here(&p, before) && [police, upstairs, far].into_iter().all(|h| is_here(&p, h)), "{:#?}", p.game.log_text);
+    assert!(p.game.log_text.iter().any(|r| r.contains("is of the gang: ")), "{:#?}", p.game.log_text);
+    p.correct();
+}
+
+/// The furniture, the goods and the sets of things go too, once the interior is there and every time it comes back. They
+/// are the game's again when the place is lost, and during a mission.
+#[test]
+fn the_things_of_the_game_leave_a_place_of_the_gang_and_come_back_with_the_game() {
+    const LAB: usize = 34;
+    let clutter = CLUTTER.iter().find(|c| c.place == LAB as u8).unwrap();
+    let door = 0x4589_E926_8CD1_492B;
+    let mut p = Session::new();
+    p.seconds(1.0);
+    let c = of_place(LAB as u8).center;
+    p.game.home = Some((c, 25.0, 700));
+    p.game.belongings = clutter.pieces.iter().map(|x| (x.0, x.1)).chain([(door, [1799.75, 605.74, 2.14])]).enumerate()
+        .map(|(i, (model, pos))| Belonging { id: BELONGINGS + i as u64, model, pos, gone: false }).collect();
+    p.game.sets = clutter.sets.iter().enumerate().map(|(i, s)| (*s, i < 3)).collect();
+    p.settle_at(LAB);
+    p.seconds(6.0);
+    let gone = |p: &Session| p.game.belongings.iter().filter(|b| b.gone).count();
+    let on = |p: &Session| clutter.sets.iter().map(|s| p.game.sets[s]).collect::<Vec<_>>();
+    let all = clutter.pieces.len();
+    assert!(all > 300 && !p.game.belongings[all].gone, "the doors stay");
+    assert_eq!((gone(&p), on(&p)), (all, vec![false; 4]), "{:#?}", p.game.log_text);
+    // The game loads the interior again, with everything in it.
+    p.game.home = Some((c, 25.0, 701));
+    p.game.belongings.iter_mut().for_each(|b| b.gone = false);
+    p.seconds(6.0);
+    assert_eq!(gone(&p), all);
+    // One of them shows up again on its own, next to the player.
+    let at = p.game.belongings[7].pos;
+    p.go(at, 0);
+    p.game.belongings[7].gone = false;
+    p.seconds(6.0);
+    assert_eq!(gone(&p), all, "{:#?}", p.game.log_text);
+    // A mission has the place as the game made it, and the gang has it back after.
+    p.game.mission = true;
+    p.seconds(6.0);
+    assert_eq!((gone(&p), on(&p)), (0, vec![true, true, true, false]));
+    p.game.mission = false;
+    p.seconds(6.0);
+    assert_eq!((gone(&p), on(&p)), (all, vec![false; 4]));
+    // Somebody takes the place.
+    let g = p.g_mut();
+    (g.owners[LAB], g.hq) = (0, None);
+    p.seconds(6.0);
+    assert_eq!((gone(&p), on(&p)), (0, vec![true, true, true, false]));
+    // The gang takes it back, and has second thoughts while its things are still going back.
+    p.g_mut().owners[LAB] = OURS;
+    p.seconds(6.0);
+    assert_eq!(gone(&p), all);
+    p.g_mut().owners[LAB] = 0;
+    while gone(&p) == all {
+        p.frames(1);
+    }
+    assert!(gone(&p) > all / 2, "a little at a time: {}", gone(&p));
+    p.g_mut().owners[LAB] = OURS;
+    p.seconds(6.0);
+    assert_eq!((gone(&p), on(&p)), (all, vec![false; 4]));
+    // Nothing is left behind when the mod goes away in the middle of it.
+    p.g_mut().owners[LAB] = 0;
+    while gone(&p) == all {
+        p.frames(1);
+    }
+    p.m.shut_down(true);
+    assert_eq!((gone(&p), on(&p)), (0, vec![true, true, true, false]));
+    p.correct();
+}
+
+/// Who regrets it abandons the headquarters on the phone, and the place is again as the game had it: with its things, its
+/// sets and its people, and without anything of the gang.
+#[test]
+fn an_abandoned_headquarters_is_again_as_the_game_had_it() {
+    const LAB: usize = 34;
+    let clutter = CLUTTER.iter().find(|c| c.place == LAB as u8).unwrap();
+    let c = of_place(LAB as u8).center;
+    let gone = |p: &Session| p.game.belongings.iter().filter(|b| b.gone).count();
+    let on = |p: &Session| clutter.sets.iter().filter(|s| p.game.sets[s]).count();
+    for is_away in [false, true] {
+        let mut p = Session::new();
+        p.seconds(1.0);
+        p.game.home = Some((c, 25.0, 700));
+        p.game.belongings = clutter.pieces.iter().enumerate().map(|(i, x)| Belonging { id: BELONGINGS + i as u64, model: x.0, pos: x.1, gone: false }).collect();
+        p.game.sets = clutter.sets.iter().enumerate().map(|(i, s)| (*s, i < 3)).collect();
+        p.settle_at(LAB);
+        p.g_mut().put(Thing::Safe, Some(Spot { x: c[0] + 1.0, y: c[1], z: c[2], heading: 0.0 }));
+        p.seconds(6.0);
+        assert_eq!((gone(&p), on(&p)), (clutter.pieces.len(), 0), "{:#?}", p.game.log_text);
+        if is_away {
+            // The game puts the interior away when the player is far.
+            p.go([c[0] + 900.0, c[1], c[2]], 0);
+            p.game.home = None;
+            p.seconds(6.0);
+        }
+        p.open_on_phone();
+        p.page(Screen::Base);
+        p.choose(|a| *a == Act::Leave(LAB as u8));
+        assert!(p.g().hq.is_some(), "one press is not enough");
+        p.choose(|a| *a == Act::Leave(LAB as u8));
+        assert_eq!((p.g().hq, p.g().owners[LAB], p.g().placed().count(), p.g().cash), (None, PLACES[LAB].owner, 0, 100_000));
+        p.put_phone_away();
+        p.seconds(6.0);
+        assert_eq!(gone(&p), 0, "{:#?}", p.game.log_text);
+        if is_away {
+            assert_eq!(on(&p), 0, "nothing is asked of an interior that is not there");
+            p.go(PLACES[LAB].pos, 0);
+            p.game.home = Some((c, 25.0, 702));
+            p.seconds(1.5);
+        }
+        assert_eq!(on(&p), 3, "{:#?}", p.game.log_text);
+        // Nobody is sent away anymore.
+        let guard = p.game.add_person(1234, [c[0] + 2.0, c[1], c[2] + 1.0], 0.0, false);
+        p.game.people.iter_mut().filter(|x| x.id == guard).for_each(|x| x.side = GUARD_SIDE);
+        p.seconds(20.0);
+        let x = p.game.people.iter().find(|x| x.id == guard).expect("they live there again");
+        assert_eq!((x.side, x.calm), (GUARD_SIDE, false));
+        p.correct();
+    }
+}
+
+/// The fallen can still be searched; and at a place of someone else nobody is touched.
+#[test]
+fn the_fallen_stay_while_the_player_is_close_and_other_places_are_left_alone() {
+    let (ours, theirs) = (for_sale(), of_a_gang());
+    let mut p = Session::at(ours);
+    let c = of_place(ours as u8).center;
+    let me = p.game.player.unwrap();
+    let down = p.game.add_person(1234, [me[0] + 2.0, me[1], c[2] + 1.0], 0.0, false);
+    let other = p.game.add_person(1234, near(theirs, 1.0, 0.0), 0.0, false);
+    p.game.people.iter_mut().filter(|x| [down, other].contains(&x.id)).for_each(|x| x.side = GUARD_SIDE);
+    p.game.people.iter_mut().filter(|x| x.id == down).for_each(|x| x.health = 0);
+    let is_here = |p: &Session, h: u64| p.game.people.iter().any(|x| x.id == h);
+    p.seconds(20.0);
+    assert!(is_here(&p, down));
+    p.go([me[0] + 70.0, me[1], me[2]], 0);
+    p.seconds(2.0);
+    assert!(!is_here(&p, down));
+    p.go(near(theirs, 5.0, 0.0), 0);
+    p.seconds(5.0);
+    assert!(is_here(&p, other));
     p.correct();
 }
 
@@ -6115,13 +6414,12 @@ fn the_arrows_of_a_window_do_not_reach_the_phone_behind_it() {
         let mut p = Session::working(for_sale());
         let s = p.g().spot(Thing::Shelf(0)).unwrap();
         p.go([s.x, s.y - 1.5, s.z + 1.0], 0);
-        p.game.open_phone(APP);
-        p.seconds(1.0);
-        p.game.lost = lost;
-        p.seconds(0.5);
         p.game.dots.iter_mut().filter(|b| b.text.contains("PRODUCT SHELF")).for_each(|b| b.complete = true);
         p.frames(3);
         p.game.dots.iter_mut().for_each(|b| b.complete = false);
+        p.game.open_phone(APP);
+        p.seconds(1.0);
+        p.game.lost = lost;
         p.seconds(0.5);
         assert!(p.m.screen().is_some_and(|s| !s.on_phone()), "{:?} {:#?}", p.m.screen(), p.game.log_text);
         [RIGHT, TOP, LEFT, LEFT].iter().for_each(|t| p.key(*t));
@@ -8045,6 +8343,8 @@ fn a_robbery_can_be_cut_short() {
 // The doors of the headquarters ------------------------------------------------------------------------------------
 
 /// A flat in the ground of the gang: its door, one that is only painted on the same wall, and the number of the interior.
+/// The state of a group of lights that nobody took from the hours of the game.
+const OF_THE_HOURS: u32 = 0x7777;
 const FRONT: u64 = 0x6812_AB5A_722A_B8AD;
 const PAINTED: u64 = 0xC9AA_8037_93A5_E682;
 const FLAT: i32 = 901;
@@ -8055,7 +8355,7 @@ const KEEP_CLOSED: &str = "Keep closed";
 const TAKE_OFF: &str = "Remove the keypad";
 
 fn a_door(number: u64, pos: V3, heading: f32) -> Leaf {
-    Leaf { number, id: 600_000 + (number & 0xFFFF), pos, heading, width: 1.1, painted: false, here_at: None, was_locked: true, locked: true, open: 0.0, wants: 0.0, until: 0, walls: [2.0; 2], touched: false }
+    Leaf { number, id: 600_000 + (number & 0xFFFF), pos, heading, width: 1.1, painted: false, here_at: None, was_locked: true, locked: true, was_stuck: false, stuck: false, open: 0.0, wants: 0.0, until: 0, walls: [2.0; 2], touched: false, was_open: false, stays_open: false, real_at: 0 }
 }
 
 impl Session {
@@ -8066,9 +8366,11 @@ impl Session {
         let painted = Leaf { painted: true, ..a_door(PAINTED, [x + 3.45, y, z - 1.0], 0.0) };
         self.game.doors = vec![painted, a_door(FRONT, [x - 0.55, y, z - 1.0], 0.0)];
     }
+    /// Somebody took the keypad off this door before: it goes back by hand.
     fn with_flat() -> Self {
         let mut p = Session::working(for_sale());
         p.add_flat();
+        p.g_mut().plain.push(Door::mark(FRONT));
         p.outside();
         p.seconds(1.0);
         p
@@ -8116,7 +8418,7 @@ fn only_who_knows_the_code_gets_in_from_the_street() {
     // The one next door is only painted on the wall.
     p.go(near(for_sale(), 14.0, -13.2), 0);
     p.seconds(1.0);
-    assert!(!p.has(TO_FIT) && p.log_text("only painted on the wall") == 1, "{:#?}", p.game.log_text);
+    assert!(!p.has(TO_FIT) && p.log_text(": Painted") == 1, "{:#?}", p.game.log_text);
     p.outside();
     p.seconds(1.0);
     p.press_prompt(TO_FIT);
@@ -8433,9 +8735,13 @@ fn in_a_mission_the_doors_are_of_the_game() {
     p.game.mission = false;
     p.seconds(8.0);
     assert!(!p.front().locked && p.keypads().len() == 2, "{:#?}", p.game.log_text);
-    // Another headquarters: the keypads of this one leave with it, and the player hears of it.
+    // With another headquarters the place is still of the gang, and so are its doors.
     let other = (0..PLACES.len()).filter(|i| PLACES[*i].owner == LOCALS).max_by_key(|i| PLACES[*i].price).unwrap();
     p.g_mut().settle(Hq { place: other as u8, pos: PLACES[other].pos });
+    p.seconds(8.0);
+    assert!(p.g().doors[0].open && !p.front().locked && p.keypads().len() == 2, "{:#?}", p.game.log_text);
+    // The place that is left takes them along, and the door is as the game had it.
+    p.g_mut().abandon(for_sale() as u8);
     p.seconds(8.0);
     assert!(p.g().doors.is_empty() && p.is_shut() && p.keypads().is_empty() && p.game.options.is_empty(), "{:#?}", p.game.log_text);
     p.correct();
@@ -8545,9 +8851,611 @@ fn a_headquarters_in_a_home_is_left_with_everything_safe() {
     p.load();
     p.seconds(6.0);
     let g = p.g();
-    assert_eq!((g.hq, g.placed().count(), g.doors.len(), g.crew.len(), g.cash), (None, 0, 0, 1, 4_321), "{:#?}", p.game.log_text);
+    assert_eq!((g.hq, g.placed().count(), g.crew.len(), g.cash), (None, 0, 1, 4_321), "{:#?}", p.game.log_text);
+    assert!(g.doors.iter().all(Door::is_as_given), "the place is still of the gang, and its door comes with a keypad: {:?}", g.doors);
     assert!(p.game.messages.iter().any(|m| m.0.contains("A home is no good")), "{:?}", p.game.messages);
-    assert!(p.keypads().is_empty() && p.game.options.is_empty());
+    p.correct();
+}
+
+/// The doors to the street of a place of the gang come with a keypad and locked, and the code is chosen by who uses the first.
+#[test]
+fn the_doors_to_the_street_come_with_a_keypad_and_locked() {
+    let mut p = Session::working(for_sale());
+    p.add_flat();
+    p.game.doors.iter_mut().for_each(|d| (d.was_locked, d.locked) = (false, false));
+    p.outside();
+    p.seconds(4.0);
+    let d = p.g().doors[0];
+    assert_eq!((p.g().doors.len(), d.id, d.is_as_given(), d.was_free, d.faces_out, p.keypads().len()), (1, FRONT, true, true, false, 2), "{:#?}", p.game.log_text);
+    assert!(p.is_shut() && !p.game.doors[0].touched && p.m.screen().is_none(), "{:?}", p.game.doors);
+    // From the street, with no code yet: whoever wants to go in chooses it, and goes in.
+    p.press_option(TO_OPEN);
+    assert_eq!(p.m.screen(), Some(Screen::Keypad(0)));
+    p.write("1234");
+    p.key(ENTER);
+    assert_eq!((p.m.screen(), p.g().code), (None, Some(1234)));
+    p.seconds(3.0);
+    assert!(p.front().open > 0.9 && !p.g().doors[0].open, "{:?}", p.front());
+    p.inside();
+    p.go(near(for_sale(), 10.0, -8.0), FLAT);
+    p.seconds(8.0);
+    assert!(p.is_shut(), "{:?}", p.front());
+    // From the inside nobody asks for it.
+    p.inside();
+    p.seconds(1.0);
+    p.press_option(TO_OPEN);
+    p.seconds(3.0);
+    assert!(p.m.screen().is_none() && p.front().open > 0.9);
+    // Another game of the same save finds the same keypad there.
+    p.go(near(for_sale(), 10.0, -18.0), 0);
+    p.seconds(8.0);
+    p.load();
+    p.seconds(4.0);
+    assert_eq!((p.g().doors.len(), p.g().code, p.keypads().len()), (1, Some(1234), 2), "{:#?}", p.game.log_text);
+    // Taken off, none comes back by itself, not even in the next game, and the door is as the game had it.
+    p.inside();
+    p.seconds(1.0);
+    p.hold_line(TAKE_OFF, 1.4);
+    p.seconds(8.0);
+    assert!(p.g().doors.is_empty() && p.keypads().is_empty() && !p.front().locked, "{:#?}", p.game.log_text);
+    p.load();
+    p.seconds(6.0);
+    assert!(p.g().doors.is_empty() && p.keypads().is_empty() && !p.front().locked, "{:#?}", p.game.log_text);
+    p.correct();
+}
+
+/// The doors between two rooms stay wide open, whatever the game had, for as long as the place is of the gang.
+#[test]
+fn the_doors_between_two_rooms_stay_open() {
+    const HALL_DOOR: u64 = 0x1111_2222_3333_4444;
+    let mut p = Session::working(for_sale());
+    p.add_flat();
+    let [x, y, z] = near(for_sale(), 10.0, -12.0);
+    p.game.doors.push(a_door(HALL_DOOR, [x - 0.55, y + 5.0, z - 1.0], 0.0));
+    let hall = |p: &Session| p.game.doors.iter().find(|d| d.number == HALL_DOOR).map(|d| (d.open > 0.9, d.locked)).unwrap();
+    p.inside();
+    p.seconds(4.0);
+    assert_eq!((hall(&p), p.g().doors.len(), p.g().doors[0].id, p.keypads().len()), ((true, false), 1, FRONT, 2), "{:#?}", p.game.log_text);
+    p.go([x, y + 4.0, z], FLAT);
+    p.seconds(15.0);
+    assert!(hall(&p) == (true, false) && p.options().is_empty(), "the game does not close it: {:?} {:?}", hall(&p), p.options());
+    // A mission has it as the game made it, and so does whoever takes the place.
+    p.game.mission = true;
+    p.seconds(8.0);
+    assert_eq!(hall(&p), (false, true), "{:#?}", p.game.log_text);
+    p.game.mission = false;
+    p.seconds(4.0);
+    assert_eq!(hall(&p), (true, false), "{:#?}", p.game.log_text);
+    // The game makes it again, closed, when the player is far.
+    p.go([x + 300.0, y, z], 0);
+    p.seconds(1.0);
+    p.game.doors.iter_mut().for_each(|d| (d.open, d.wants, d.locked, d.stuck) = (0.0, 0.0, d.was_locked, d.was_stuck));
+    p.inside();
+    p.seconds(4.0);
+    assert_eq!(hall(&p), (true, false), "{:#?}", p.game.log_text);
+    p.g_mut().abandon(for_sale() as u8);
+    p.seconds(8.0);
+    assert!(hall(&p) == (false, true) && p.is_shut() && p.keypads().is_empty(), "{:#?}", p.game.log_text);
+    p.correct();
+}
+
+/// In some places the game holds every door where it is, as soon as the area is loaded: the gang uses them like any other, and
+/// they are held again when it goes.
+#[test]
+fn a_door_the_game_holds_in_place_is_like_any_other() {
+    const HALL_DOOR: u64 = 0x1111_2222_3333_4444;
+    const OTHER_HALL: u64 = 0x1111_2222_3333_5555;
+    let mut p = Session::working(for_sale());
+    p.add_flat();
+    let [x, y, z] = near(for_sale(), 10.0, -12.0);
+    p.game.doors.extend([a_door(HALL_DOOR, [x - 0.55, y + 5.0, z - 1.0], 0.0), a_door(OTHER_HALL, [x - 0.55, y + 8.0, z - 1.0], 0.0)]);
+    // One only held, without a lock, and one only locked.
+    p.game.doors.iter_mut().for_each(|d| (d.was_stuck, d.was_locked) = (d.number != OTHER_HALL, d.number != HALL_DOOR));
+    p.game.doors.iter_mut().for_each(|d| (d.stuck, d.locked) = (d.was_stuck, d.was_locked));
+    let all = |p: &Session| [FRONT, HALL_DOOR, OTHER_HALL].map(|n| p.game.doors.iter().find(|d| d.number == n).map(|d| (d.open > 0.9, d.locked, d.stuck)).unwrap());
+    p.inside();
+    p.seconds(4.0);
+    assert_eq!((all(&p), p.g().doors.len(), p.keypads().len()), ([(false, true, false), (true, false, false), (true, false, false)], 1, 2), "{:#?}", p.game.log_text);
+    p.press_option(TO_OPEN);
+    p.seconds(3.0);
+    assert_eq!(all(&p)[0], (true, false, false), "{:#?}", p.game.log_text);
+    // Far away the game makes them again, and holds them again.
+    p.go([x + 300.0, y, z], 0);
+    p.seconds(1.0);
+    p.game.doors.iter_mut().for_each(|d| (d.open, d.wants, d.locked, d.stuck) = (0.0, 0.0, d.was_locked, d.was_stuck));
+    p.inside();
+    p.seconds(4.0);
+    assert_eq!(all(&p), [(false, true, false), (true, false, false), (true, false, false)], "{:#?}", p.game.log_text);
+    p.g_mut().abandon(for_sale() as u8);
+    p.seconds(8.0);
+    assert_eq!(all(&p), [(false, true, true), (false, false, true), (false, true, false)], "{:#?}", p.game.log_text);
+    p.correct();
+}
+
+/// With more apps than places, ViceCrew is alone on the second page of the phone: the player is told once where it is, it opens
+/// from there, and on the first page every icon is of another app, also the one in the place it has on its own page.
+#[test]
+fn the_app_on_the_second_page_of_the_phone_opens_from_there() {
+    const SAYS: &str = "next page of the phone";
+    let told = |p: &Session| p.game.subtitles.iter().filter(|s| s.contains(SAYS)).count();
+    let mut p = Session::working(for_sale());
+    p.game.open_phone_anew();
+    p.seconds(2.0);
+    assert_eq!((told(&p), p.g().knows_page), (0, false), "there is only one page: {:?}", p.game.subtitles);
+    p.game.phone = false;
+    p.seconds(5.0);
+    p.game.pages = 2;
+    p.game.open_phone_anew();
+    p.seconds(2.0);
+    assert_eq!((told(&p), p.g().knows_page, p.game.held()), (1, true, [0; 3]), "{:#?}", p.game.log_text);
+    for by_pad in [false, true] {
+        let press = |p: &mut Session, t: u8| match [TOP, BOTTOM].iter().position(|x| *x == t) {
+            _ if !by_pad => p.key(t),
+            Some(i) => p.button(1 << i),
+            None => p.button(if t == ENTER { 0x1000 } else { 0x2000 }),
+        };
+        (0..4).for_each(|_| press(&mut p, BOTTOM));
+        p.seconds(0.5);
+        assert_eq!((p.game.page, p.game.highlight), (1, APP));
+        for _ in 0..2 {
+            press(&mut p, ENTER);
+            p.seconds(1.0);
+            assert_eq!((p.m.screen(), p.game.others_opened), (Some(Screen::Home), 0), "{:#?}", p.game.log_text);
+            press(&mut p, BACK);
+            p.seconds(1.0);
+            assert_eq!((p.m.screen(), p.game.phone, p.game.highlight), (None, true, APP));
+        }
+        // Back on the first page, right away: up to its first icon, which has the place of ViceCrew on the other one.
+        (0..4).for_each(|_| press(&mut p, TOP));
+        assert_eq!((p.game.page, p.game.highlight), (0, icon_at(0)));
+        press(&mut p, ENTER);
+        p.seconds(1.0);
+        assert_eq!((p.m.screen(), p.game.others_opened), (None, 1), "{:#?}", p.game.log_text);
+        p.game.phone = false;
+        p.seconds(5.0);
+        p.game.others_opened = 0;
+        p.game.open_phone_anew();
+        p.seconds(2.0);
+        assert_eq!((told(&p), p.game.leftovers()), (1, vec![]), "only once");
+    }
+    // Nor in the next game.
+    p.game.phone = false;
+    p.seconds(6.0);
+    p.load();
+    p.seconds(2.0);
+    p.game.open_phone_anew();
+    p.seconds(2.0);
+    assert_eq!((told(&p), p.g().knows_page), (1, true));
+    p.game.phone = false;
+    p.seconds(1.0);
+    p.correct();
+}
+
+/// Who opened the app from its page already knows where it is.
+#[test]
+fn whoever_found_the_second_page_is_not_told_about_it() {
+    let mut p = Session::working(for_sale());
+    p.game.pages = 2;
+    p.game.open_phone(APP);
+    p.seconds(1.0);
+    p.key(ENTER);
+    p.seconds(1.0);
+    assert_eq!((p.m.screen(), p.g().knows_page), (Some(Screen::Home), true), "{:#?}", p.game.log_text);
+    p.put_phone_away();
+    p.seconds(5.0);
+    p.game.open_phone_anew();
+    p.seconds(2.0);
+    assert!(!p.game.subtitles.iter().any(|s| s.contains("next page of the phone")), "{:?}", p.game.subtitles);
+    p.game.phone = false;
+    p.seconds(1.0);
+    p.correct();
+}
+
+/// With the phone in the hand, its keys are of what it shows: nothing around the player asks for one.
+#[test]
+fn nothing_asks_for_a_key_while_the_phone_is_in_the_hand() {
+    let mut p = Session::with_keypad();
+    p.outside();
+    p.seconds(1.0);
+    assert_eq!(p.options(), [TO_OPEN, KEEP_OPEN, TAKE_OFF]);
+    p.game.open_phone(icon_at(0));
+    p.seconds(1.0);
+    assert!(p.options().is_empty(), "{:?}", p.options());
+    p.game.phone = false;
+    p.seconds(3.0);
+    assert_eq!(p.options(), [TO_OPEN, KEEP_OPEN, TAKE_OFF]);
+    let s = p.g().spot(Thing::Shelf(0)).unwrap();
+    p.go([s.x, s.y - 1.5, s.z + 1.0], 0);
+    p.seconds(1.0);
+    assert!(p.has("PRODUCT SHELF"), "{:#?}", p.game.log_text);
+    // VISE may not know the phone is there: the hand of the player says it.
+    for lost in [false, true] {
+        p.game.open_phone(icon_at(0));
+        p.seconds(1.0);
+        p.game.lost = lost;
+        p.seconds(0.5);
+        assert!(!p.has("PRODUCT SHELF"), "lost {lost}");
+        p.game.phone = false;
+        p.seconds(3.0);
+        assert!(p.has("PRODUCT SHELF"), "lost {lost}: {:#?}", p.game.log_text);
+    }
+    p.correct();
+}
+
+/// From far away the game only makes a door of the leaf later: the mod looks at it again.
+#[test]
+fn a_leaf_that_becomes_a_door_later_is_found() {
+    const HALL_DOOR: u64 = 0x1111_2222_3333_4444;
+    let mut p = Session::working(for_sale());
+    p.add_flat();
+    let [x, y, z] = near(for_sale(), 10.0, -12.0);
+    let real_at = p.game.frame + 8 * 30;
+    p.game.doors.push(Leaf { real_at, ..a_door(HALL_DOOR, [x - 0.55, y + 5.0, z - 1.0], 0.0) });
+    let is_open = |p: &Session| p.game.doors.iter().find(|d| d.number == HALL_DOOR).unwrap().open > 0.9;
+    p.inside();
+    p.seconds(6.0);
+    assert!(!is_open(&p) && p.game.frame < real_at);
+    p.seconds(14.0);
+    assert!(is_open(&p), "{:#?}", p.game.log_text);
+    p.correct();
+}
+
+/// The game leaves some of the doors to the street wide open: the gang closes them, and then they are like the others. Without
+/// its keypad, which somebody took off, it stays as the game has it.
+#[test]
+fn a_door_to_the_street_the_game_leaves_open_is_closed() {
+    const LAB: usize = 34;
+    for plain in [false, true] {
+        let mut p = Session::new();
+        p.seconds(1.0);
+        p.game.home = Some((of_place(LAB as u8).center, 40.0, 700));
+        let [street, hall] = [1u64, 2].map(|n| n << 40 | 0x100 + n);
+        p.game.doors = vec![a_door(street, [1799.75, 605.74, 2.14], 1.42), a_door(hall, [1816.86, 607.75, 3.34], -1.7)];
+        p.game.doors.iter_mut().for_each(|d| (d.was_open, d.was_locked, d.locked) = (true, false, false));
+        if plain {
+            p.g_mut().plain.push(Door::mark(street));
+        }
+        p.settle_at(LAB);
+        p.go([1809.0, 605.0, 3.3], 700);
+        p.seconds(12.0);
+        let is = |p: &Session, n: u64| p.game.doors.iter().find(|d| d.number == n).map(|d| (d.open > 0.9, d.locked)).unwrap();
+        assert_eq!((is(&p, street), p.g().doors.len()), if plain { ((true, false), 0) } else { ((false, true), 1) }, "{:#?}", p.game.log_text);
+        assert_eq!((p.log_text("the game leaves it open"), is(&p, hall)), (!plain as usize, (true, false)), "{:#?}", p.game.log_text);
+        p.g_mut().abandon(LAB as u8);
+        p.seconds(8.0);
+        assert!(!is(&p, street).1 && !is(&p, hall).1, "neither was locked before: {:#?}", p.game.log_text);
+        p.correct();
+    }
+}
+
+/// The two leaves of a double door are one door: one keypad, and what one does the other does.
+#[test]
+fn a_double_door_is_one_door() {
+    const OTHER: u64 = 0x5555_6666_7777_8888;
+    let mut p = Session::working(for_sale());
+    p.add_flat();
+    let [x, y, z] = near(for_sale(), 10.0, -12.0);
+    p.game.doors = vec![a_door(FRONT, [x - 1.1, y, z - 1.0], 0.0), a_door(OTHER, [x + 1.1, y, z - 1.0], std::f32::consts::PI)];
+    p.game.doors.iter_mut().for_each(|d| d.walls = [0.0; 2]);
+    p.game.boxes = [-3.0, 1.1].map(|dx| ([x + dx, y - 0.1, z - 1.0], [x + dx + 1.9, y + 0.1, z + 2.0], 1)).to_vec();
+    let both = |p: &Session| p.game.doors.iter().map(|d| (d.open > 0.9, d.locked)).collect::<Vec<_>>();
+    p.outside();
+    p.seconds(6.0);
+    assert_eq!((p.g().doors.len(), p.keypads().len(), both(&p)), (1, 2, vec![(false, true); 2]), "{:#?}", p.game.log_text);
+    let [a, b] = [0, 1].map(|i| p.keypads()[i].pos);
+    assert!((a[0] - b[0]).abs() > 2.0, "one at each end of the opening: {a:?} {b:?}");
+    // Both halves are known by now: nobody measures the wall again.
+    p.game.lines = [0; 2];
+    p.seconds(4.0);
+    assert!(p.game.lines[1] <= 40, "{} lines looked along in one frame", p.game.lines[1]);
+    p.g_mut().code = Some(1234);
+    p.press_option(TO_OPEN);
+    p.write("1234");
+    p.seconds(3.0);
+    assert_eq!(both(&p), [(true, false); 2], "{:#?}", p.game.log_text);
+    p.go([x, y - 9.0, z], 0);
+    p.seconds(10.0);
+    assert_eq!(both(&p), [(false, true); 2], "{:#?}", p.game.log_text);
+    // Without its keypad, the other half does not get one.
+    p.g_mut().take_off(0);
+    p.outside();
+    p.seconds(8.0);
+    assert!(p.g().doors.is_empty() && p.keypads().is_empty(), "{:#?}", p.game.log_text);
+    p.correct();
+}
+
+/// With wall at only one end of the door, the keypads are back to back, with a thin wall between them: there are two, and not
+/// one more each time the mod looks for them. And if they are never there, the mod does not make them forever.
+#[test]
+fn keypads_back_to_back_do_not_multiply() {
+    for swallows in [false, true] {
+        let mut p = Session::working(for_sale());
+        p.add_flat();
+        let [x, y, z] = near(for_sale(), 10.0, -12.0);
+        p.game.doors.remove(0);
+        p.game.doors[0].walls = [0.0; 2];
+        p.game.boxes = vec![([x - 3.0, y - 0.1, z - 1.0], [x - 0.55, y + 0.1, z + 2.0], 1)];
+        p.outside();
+        let mut made = std::collections::BTreeSet::new();
+        for _ in 0..120 {
+            p.seconds(0.5);
+            made.extend(p.game.objects.iter().filter(|o| o.model == keypad()).map(|o| o.id));
+            if swallows {
+                p.game.objects.retain(|o| o.model != keypad());
+            }
+        }
+        if swallows {
+            assert!((2..=8).contains(&made.len()), "{} of them", made.len());
+        } else {
+            assert_eq!((made.len(), p.keypads().len()), (2, 2), "{:#?}", p.game.log_text);
+        }
+        p.correct();
+    }
+}
+
+/// The doors of the places are known one by one: which are for the street, and to which side of them it is.
+#[test]
+fn the_doors_of_a_place_are_told_apart_even_if_the_game_says_it_is_all_one_interior() {
+    const LAB: usize = 34;
+    let mut p = Session::new();
+    p.seconds(1.0);
+    p.game.home = Some((of_place(LAB as u8).center, 40.0, 700));
+    let [street, hall, fake] = [1u64, 2, 3].map(|n| n << 40 | 0x100 + n);
+    p.game.doors = vec![a_door(street, [1799.75, 605.74, 2.14], 1.42), a_door(hall, [1816.86, 607.75, 3.34], -1.7), a_door(fake, [1820.16, 600.63, 2.74], 0.1)];
+    p.settle_at(LAB);
+    p.go([1809.0, 605.0, 3.3], 700);
+    p.seconds(4.0);
+    let d: Vec<(u64, bool)> = p.g().doors.iter().map(|d| (d.id, d.faces_out)).collect();
+    assert_eq!(d, [(street, true)], "it faces west, and the lab is to the east: {:#?}", p.game.log_text);
+    let is = |p: &Session, n: u64| p.game.doors.iter().find(|d| d.number == n).map(|d| (d.open > 0.9, d.locked, d.touched)).unwrap();
+    assert_eq!((is(&p, street).1, is(&p, hall), is(&p, fake)), (true, (true, false, true), (false, true, false)), "{:#?}", p.game.log_text);
+    // Turned around, the street is behind it.
+    let mut p = Session::new();
+    p.seconds(1.0);
+    p.game.home = Some((of_place(LAB as u8).center, 40.0, 700));
+    let mut turned = a_door(street, [1799.75, 605.74, 2.14], 1.42 + std::f32::consts::PI);
+    turned.width = -1.1;
+    p.game.doors = vec![turned];
+    p.settle_at(LAB);
+    p.go([1809.0, 605.0, 3.3], 700);
+    p.seconds(4.0);
+    assert_eq!(p.g().doors.iter().map(|d| (d.id, d.faces_out)).collect::<Vec<_>>(), [(street, false)], "{:#?}", p.game.log_text);
+    p.correct();
+}
+
+/// The lights of a place of the gang are on, however the game left them, until somebody turns them off: on the wall or on the
+/// phone. A mission has them as the game wants.
+#[test]
+fn the_lights_of_a_place_are_as_the_gang_left_them() {
+    const LAB: usize = 34;
+    let lamps = &LAMPS[LAB];
+    let by_night: Vec<u32> = lamps.groups.iter().filter(|g| g.1 != 0).map(|g| g.0).collect();
+    let mut p = Session::new();
+    p.seconds(1.0);
+    p.game.lamps = lamps.groups.iter().map(|g| (g.0, g.2)).collect();
+    let is = |p: &Session, lit: bool| lamps.groups.iter().filter(|g| g.1 != 0).all(|g| p.game.lamps[&g.0] == if lit { g.1 } else { g.2 });
+    p.settle_at(LAB);
+    p.seconds(1.0);
+    assert!(by_night.len() >= 2 && is(&p, true), "{:X?} {:#?}", p.game.lamps, p.game.log_text);
+    // The game puts its own back.
+    p.game.lamps.iter_mut().for_each(|l| *l.1 = OF_THE_HOURS);
+    p.seconds(1.0);
+    assert!(is(&p, true), "{:X?}", p.game.lamps);
+    let by_day = lamps.groups.iter().find(|g| g.1 == 0).unwrap();
+    assert_eq!(p.game.lamps[&by_day.0], OF_THE_HOURS, "the light of the day is of the game");
+    // The switch, with the key of the lines.
+    let [x, y, z] = lamps.switches[0];
+    p.go([x + 0.5, y, z + 1.0], 700);
+    p.seconds(1.0);
+    assert_eq!(p.options(), ["Turn the lights off"], "{:#?}", p.game.log_text);
+    p.press_option("Turn the lights off");
+    p.seconds(1.0);
+    assert!(is(&p, false) && p.game.lamps[&by_day.0] == by_day.2 && !p.g().is_lit(LAB as u8), "{:X?}", p.game.lamps);
+    assert_eq!(p.options(), ["Turn the lights on"]);
+    // They stay off in the next game.
+    p.seconds(6.0);
+    p.load();
+    p.game.lamps = lamps.groups.iter().map(|g| (g.0, OF_THE_HOURS)).collect();
+    p.seconds(3.0);
+    assert!(is(&p, false) && !p.g().is_lit(LAB as u8), "{:X?} {:#?}", p.game.lamps, p.game.log_text);
+    p.game.mission = true;
+    p.seconds(3.0);
+    assert!(p.game.lamps.values().all(|s| *s == OF_THE_HOURS), "{:X?}", p.game.lamps);
+    p.game.mission = false;
+    p.seconds(3.0);
+    assert!(is(&p, false));
+    // On the phone.
+    p.open_on_phone();
+    p.page(Screen::Base);
+    p.choose(|a| *a == Act::Lights(LAB as u8));
+    p.put_phone_away();
+    p.seconds(1.0);
+    assert!(is(&p, true) && p.game.lamps[&by_day.0] == OF_THE_HOURS, "{:X?}", p.game.lamps);
+    // Far away the game has it all put away, and nothing is asked of it.
+    p.go([x + 900.0, y, z], 0);
+    p.game.lamps.clear();
+    p.seconds(2.0);
+    p.correct();
+}
+
+/// In the rooms of a place the map shows them, and nothing of the gang covers it: neither the crown nor the dots of who is not
+/// really there.
+#[test]
+fn inside_a_place_the_map_does_not_have_the_icon_of_it() {
+    for known in [false, true] {
+        let place = for_sale();
+        let mut p = Session::working(place);
+        if known {
+            p.game.explored = (0..PLACES.len()).collect();
+        }
+        p.seconds(4.0);
+        let shows = |p: &Session| p.icons() + p.dressed().len();
+        assert_eq!(shows(&p), 1, "{:#?}", p.game.log_text);
+        let at = p.game.player.unwrap();
+        p.go(at, 321);
+        p.seconds(2.0);
+        assert_eq!((shows(&p), p.without_icon()), (0, vec![place]), "{known}: {:#?}", p.game.log_text);
+        p.go(at, 0);
+        p.seconds(5.0);
+        assert_eq!((shows(&p), p.icons() == 0), (1, known), "{known}: {:#?}", p.game.log_text);
+        // Going in and out many times does not use up the tries of the crown.
+        for _ in 0..12 {
+            p.go(at, 321);
+            p.seconds(1.0);
+            p.go(at, 0);
+            p.seconds(1.0);
+        }
+        p.seconds(5.0);
+        assert_eq!((shows(&p), p.icons() == 0), (1, known), "{known}: {:#?}", p.game.log_text);
+        p.correct();
+    }
+}
+
+/// Who works at the place but is not in front of the player would be on the map right under the crown, and would keep the pointer
+/// away from it. Over the rooms the player is in they do not show either: only the ones who are there do.
+#[test]
+fn the_dots_of_who_is_not_there_are_not_over_the_crown_or_the_rooms() {
+    for refuse in [true, false] {
+        let mut p = Session::working(for_sale());
+        p.game.refuse_people = refuse;
+        let key = p.member(Job::Guard, Some(2));
+        p.seconds(8.0);
+        let at = p.game.player.unwrap();
+        let crown = door(for_sale() as u8);
+        assert!(p.workers().iter().all(|w| (w.1[0] - crown[0]).hypot(w.1[1] - crown[1]) > 15.0), "{:?} {crown:?}", p.workers());
+        assert!(!refuse || p.workers().is_empty(), "{:?}", p.workers());
+        p.go(at, 321);
+        p.seconds(4.0);
+        assert_eq!((p.workers().len(), p.body(key).is_some()), (!refuse as usize, !refuse), "{:?}", p.workers());
+        p.go(at, 0);
+        p.seconds(2.0);
+        assert!(p.workers().iter().all(|w| (w.1[0] - crown[0]).hypot(w.1[1] - crown[1]) > 15.0), "{:?} {crown:?}", p.workers());
+    }
+}
+
+/// The game does not always give a hideout the figure of who has it at the start of the story: the crown is on it all the same.
+#[test]
+fn an_icon_with_an_unexpected_figure_gets_the_crown() {
+    let place = for_sale();
+    let mut p = Session::working(place);
+    p.game.explored = (0..PLACES.len()).collect();
+    p.seconds(4.0);
+    assert_eq!(p.dressed(), [place]);
+    let other = of_a_gang();
+    for i in [place, other] {
+        p.game.official.get_mut(&i).unwrap().figure = 0x1234;
+    }
+    p.seconds(3.0);
+    assert_eq!((p.dressed(), p.game.official[&other].figure), (vec![place], 0x1234), "{:#?}", p.game.log_text);
+    p.correct();
+}
+
+/// The player walks into a place, or out of it, while an icon is being made again. The game takes longer or not to bring it, and
+/// in some of them it comes at the very moment in which the mod looks at all of them: the crown goes on it only once.
+#[test]
+fn walking_in_while_the_crown_goes_on_does_not_put_it_twice() {
+    let (place, other) = (for_sale(), of_a_gang());
+    let mut p = Session::working(place);
+    p.game.explored = (0..PLACES.len()).collect();
+    p.seconds(4.0);
+    let at = p.game.player.unwrap();
+    for late in 0..16 {
+        p.g_mut().owners[other] = 0;
+        p.go(at, 0);
+        p.seconds(3.0);
+        p.g_mut().owners[other] = OURS;
+        let left = (0..90).any(|_| { p.frames(1); p.game.official[&other].number.is_none() });
+        assert!(left, "{late}: {:#?}", p.game.log_text);
+        p.game.official.get_mut(&other).unwrap().due = p.game.frame + 12 + late;
+        // Frames of the game are not all of one length: what the mod does by the second falls on any of them.
+        for _ in 0..=late {
+            p.game.next_frame();
+            p.m.update(0.045);
+        }
+        p.go(at, 321);
+        p.seconds(4.0);
+        assert!(p.game.errors.is_empty() && p.dressed().contains(&other), "{late}: {:?} {:?}", p.game.errors, p.game.official[&other]);
+    }
+}
+
+/// The mod loses sight of the icon with the crown, asks for another one, and the game does not take that one away.
+#[test]
+fn an_icon_that_stays_does_not_get_the_crown_twice() {
+    let place = for_sale();
+    let mut p = Session::working(place);
+    p.game.explored = (0..PLACES.len()).collect();
+    p.seconds(4.0);
+    assert_eq!(p.dressed(), [place]);
+    let o = p.game.official.get_mut(&place).unwrap();
+    (o.number, o.due) = (o.number.map(|n| n ^ 3), i32::MAX);
+    let wears = o.wears.clone();
+    p.seconds(20.0);
+    assert_eq!((p.dressed(), &p.game.official[&place].wears), (vec![place], &wears), "{:#?}", p.game.log_text);
+    p.correct();
+}
+
+/// The game takes the icons away and makes them again wherever there is space: the space of the gang's may get the one of another
+/// place.
+#[test]
+fn the_icon_of_another_place_in_the_same_space_does_not_get_the_crown() {
+    let (place, other) = (for_sale(), of_a_gang());
+    let mut p = Session::working(place);
+    p.game.explored = (0..PLACES.len()).collect();
+    p.seconds(4.0);
+    assert_eq!(p.dressed(), [place]);
+    p.game.moved = [(place, other), (other, place)].into();
+    for i in [place, other] {
+        let o = p.game.official.get_mut(&i).unwrap();
+        (o.number, o.due) = (None, 0);
+    }
+    p.seconds(8.0);
+    assert_eq!((p.dressed(), p.of_the_story().contains(&other)), (vec![place], true), "{:X?} {:#?}", p.game.official, p.game.log_text);
+    p.correct();
+}
+
+/// The game closes for some days the hideout the player just emptied, and draws a clock on its icon. One of the gang is not
+/// closed.
+#[test]
+fn the_icon_of_the_gang_does_not_have_the_clock_of_a_closed_place() {
+    const CLOCK: [u32; 2] = [0x411A_3956, 0x5D1B_27CB];
+    let place = for_sale();
+    let mut p = Session::working(place);
+    p.game.explored = (0..PLACES.len()).collect();
+    p.seconds(4.0);
+    assert_eq!(p.dressed(), [place]);
+    // It closes that one and another, which is not of the gang.
+    let other = of_a_gang();
+    for i in [place, other] {
+        let o = p.game.official.get_mut(&i).unwrap();
+        o.wears.extend(CLOCK);
+        o.figure = 0x1234;
+    }
+    p.seconds(3.0);
+    assert_eq!(p.dressed(), [place], "{:X?} {:#?}", p.game.official[&place], p.game.log_text);
+    assert_eq!((p.game.official[&other].figure, p.game.official[&other].wears.len()), (0x1234, 3), "the others are as the game has them");
+    p.correct();
+}
+
+/// Some places have more than one interior: each one is emptied when the game has it.
+#[test]
+fn every_interior_of_a_place_is_emptied() {
+    let rooms: Vec<_> = CLUTTER.iter().filter(|c| c.place == 0).collect();
+    assert_eq!(rooms.len(), 2);
+    let mut p = Session::new();
+    p.seconds(1.0);
+    p.game.belongings = rooms.iter().flat_map(|c| c.pieces).enumerate().map(|(i, x)| Belonging { id: BELONGINGS + i as u64, model: x.0, pos: x.1, gone: false }).collect();
+    let first = rooms[0].pieces.len();
+    let gone = |p: &Session| { let [a, b] = [&p.game.belongings[..first], &p.game.belongings[first..]].map(|v| v.iter().filter(|b| b.gone).count()); (a, b) };
+    p.game.home = Some((rooms[0].at, 3.0, 700));
+    p.settle_at(0);
+    p.seconds(3.0);
+    assert_eq!(gone(&p), (first, 0), "{:#?}", p.game.log_text);
+    p.game.home = Some((rooms[1].at, 3.0, 701));
+    p.seconds(3.0);
+    assert_eq!(gone(&p), (first, rooms[1].pieces.len()), "{:#?}", p.game.log_text);
+    p.g_mut().abandon(0);
+    p.seconds(2.0);
+    assert_eq!(gone(&p), (0, 0), "{:#?}", p.game.log_text);
     p.correct();
 }
 
@@ -8629,11 +9537,11 @@ fn the_third_wrong_code_shocks_the_player() {
         p.game.player_health = before;
         p.seconds(1.0);
         let n = p.game.shocks.len();
-        // Someone who is after the player and does nothing yet, across the street.
+        // Someone who is after the player and does nothing yet, across the street: of the police, who is not put out of a place.
         let far = p.game.player.map(|[x, y, z]| [x - 25.0, y, z]).unwrap();
         let someone = (before == 200).then(|| p.game.add_person(1234, far, 0.0, false));
         if let Some(h) = someone {
-            p.change(h, |x| (x.task, x.holds_fire) = (Task::Fight(PLAYER), true));
+            p.change(h, |x| (x.task, x.holds_fire, x.side) = (Task::Fight(PLAYER), true, 2_761_840_924));
         }
         for wrong in 0..3 {
             assert_eq!((p.game.shocks.len(), p.game.player_health), (n, before), "after {wrong}");
@@ -8658,6 +9566,7 @@ fn the_third_wrong_code_shocks_the_player() {
         // Nobody of the gang takes it for an attack.
         assert!(!matches!(p.body(key).unwrap().task, Task::Fight(_)), "{:#?}", p.game.log_text);
         if let Some(h) = someone {
+            assert!(p.game.people.iter().any(|x| x.id == h && x.task == Task::Fight(PLAYER)), "still after the player");
             assert_eq!(p.log_text("the player was hit"), 0, "{:#?}", p.game.log_text);
             p.game.take_away(h);
         }
@@ -8782,6 +9691,9 @@ fn each_job_has_its_color_on_the_map() {
     let jobs = [Job::Guard, Job::Make, Job::Gather, Job::Sell];
     let keys = jobs.map(|j| p.member(j, None));
     let idle = p.member(Job::Idle, None);
+    // Inside the place, where there is no crown over them.
+    let at = p.game.player.unwrap();
+    p.go(at, 321);
     p.seconds(20.0);
     let mut styles: Vec<u32> = p.workers().iter().map(|w| w.0).collect();
     styles.sort_unstable();
@@ -8867,6 +9779,7 @@ fn make_chaos(seed: u64, frames: usize) {
                 _ => p.game.open_phone_anew(),
             },
             493 => p.game.says_late = !p.game.says_late,
+            494 if !p.game.phone => p.game.pages = 3 - p.game.pages,
             89..=110 => p.game.launched = p.game.phone,
             111 | 112 => p.game.known = 0,
             113..=140 => p.game.minutes += chance(90) as i64,
@@ -9106,7 +10019,7 @@ fn make_chaos(seed: u64, frames: usize) {
         println!("seed {seed}: more than four things: {things:?}");
     }
     assert!(things.iter().filter(|t| t.3 == i32::MAX).count() <= 4, "seed {seed}: {things:?} {:#?}", p.game.log_text.iter().rev().take(20).collect::<Vec<_>>());
-    assert_eq!(p.m.props_ready() + carried, p.game.objects.len(), "seed {seed}: extra or missing prop in the world: {:?}", p.game.objects.iter().map(|o| (o.id, o.model, o.pos, o.frozen, o.vanishes_at)).collect::<Vec<_>>());
+    assert_eq!(p.m.props_ready() + carried, p.game.objects.len(), "seed {seed}: extra or missing prop in the world: {:?} {:#?}", p.game.objects.iter().map(|o| (o.id, o.model, o.pos, o.frozen, o.vanishes_at)).collect::<Vec<_>>(), p.game.log_text.iter().rev().take(60).collect::<Vec<_>>());
     assert_eq!(p.game.icons.iter().filter(|i| is_crown(i.style)).count() + p.dressed().len(), p.g().turf(), "seed {seed}: {:?} {:?} {:?} {:#?}", p.dressed(), p.g().owners, p.game.official, p.game.log_text.iter().rev().take(60).collect::<Vec<_>>());
     assert!(p.game.swaps.is_empty() && p.dressed().iter().all(|i| p.g().owners[*i] == OURS), "seed {seed}");
     assert_eq!(p.game.leftovers(), [""; 0], "seed {seed} {:?} {:#?}", p.m.screen(), p.game.log_text.iter().rev().take(14).collect::<Vec<_>>());

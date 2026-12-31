@@ -1,13 +1,16 @@
 //! What of the gang goes on in the world, frame by frame: people, things, vehicles, fights and icons.
 
+use crate::bare::Bare;
 use crate::bridge::{mm3_64, Id, V3};
 use crate::cast::{Actor, Seen, Who};
 use crate::crew::{find, key_of, Alert, Player};
-use crate::doors::{Leaf, Walker, KEYPAD};
+use crate::doors::{Leaf, Untouched, Walker, KEYPAD};
 use crate::focus::{Choice, Someone, REACH};
 use crate::furniture;
 use crate::game::Mod;
+use crate::glass::in_hand;
 use crate::heist::{POLICE, SECURITY};
+use crate::lights::switch_near;
 use crate::lines::Line;
 use crate::marks::{Look, Mark};
 use crate::pocket::Opened;
@@ -34,6 +37,8 @@ const PROMPT: f32 = 12.0;
 /// closest one, and the one that already had it until another is this much closer.
 const ALONE: f32 = 2.5;
 const STAYS: f32 = 0.3;
+/// Meters around the crown of a place in which nobody has a dot of their own on the map.
+const OVER_THE_CROWN: f32 = 15.0;
 /// The mark at the end of the route.
 const WAY: u32 = 70;
 /// Seconds the gang holds a place before the rules say how the attack ended, when the player is not there.
@@ -111,7 +116,10 @@ impl Mod {
         self.heist.forget();
         self.recruits.forget();
         (self.choosing, self.shock) = (None, None);
+        self.bare.leave(&self.p);
+        self.lights.leave(&self.p);
         if forget {
+            self.bare = Bare::default();
             self.crew.forget();
             self.cast.forget(self.now);
             self.cars.forget();
@@ -141,12 +149,14 @@ impl Mod {
             if places {
                 self.stop_the_way();
                 self.marks.sync(&self.p, now, &[]);
-                self.official.sync(&self.p, now, None, |_| false);
+                self.official.sync(&self.p, now, None, None, |_| false);
                 self.placards.tend(&self.p, now, None, |_| false);
                 self.prompts.sync(&self.p, now, Vec::new());
                 self.props.want(now, Vec::new());
                 self.cast.send_strays_away(&self.p, now);
             }
+            self.bare.settle_debts(&self.p, now, |_| false);
+            self.lights.leave(&self.p);
             self.props.tend(&self.p, now, who, interior, pos);
             self.crew.sweep(&self.p, now);
             self.focus.rest(&self.p, now);
@@ -186,17 +196,25 @@ impl Mod {
                 self.p.subtitle(t("Nobody around here wants to join. Try another street."), 5000);
             }
         }
+        if let Some(g) = &self.gang {
+            self.bare.tend(&self.p, now, g, &self.cast, &player);
+            self.lights.tend(&self.p, now, g, pos);
+        }
         self.calm_the_guards(who, pos);
         self.follow_the_way(pos);
         self.tend_doors(player);
         if places {
+            let inside = self.gang.as_ref().and_then(|g| turf::rooms(g, pos, interior));
             if let (Some(g), Ok(dress)) = (&self.gang, self.marks.dress()) {
-                self.official.sync(&self.p, now, dress, |i| g.owners[i] == OURS);
+                self.official.sync(&self.p, now, dress, inside, |i| g.owners[i] == OURS);
                 self.placards.tend(&self.p, now, Some(g), |i| self.official.wears(i));
             }
-            let marks = self.marks_now();
+            let marks = self.marks_now(inside);
             self.marks.sync(&self.p, now, &marks);
-            let wanted = if self.idle() { self.prompts_here(player) } else { Vec::new() };
+            let mut wanted = if self.idle() { self.prompts_here(player) } else { Vec::new() };
+            if !wanted.is_empty() && self.has_phone(player.h) {
+                wanted.clear();
+            }
             self.prompts.sync(&self.p, now, wanted);
         }
         if self.idle() {
@@ -568,8 +586,8 @@ impl Mod {
         self.angry.iter().copied().filter(|a| self.p.exists(a.h)).chain(shot).collect()
     }
 
-    /// The game's own guards of the places that are now of the gang, or of a partner, take the player's side. Proved
-    /// in the game: the side alone is not enough, they also have to stop answering to what happens around.
+    /// The game's own guards of the places of a partner take the player's side: the ones of the places of the gang leave,
+    /// see `bare`. Proved in the game: the side alone is not enough, they also have to stop answering to what happens around.
     fn calm_the_guards(&mut self, who: Id, pos: V3) {
         if !Self::turn(self.now, &mut self.guards_due, 0.5) {
             return;
@@ -595,7 +613,8 @@ impl Mod {
             true
         });
         let Some(g) = gang else { return };
-        let Some(place) = (0..PLACES.len() as u8).find(|i| ours(g.owners[*i as usize]) && from_edge(*i, pos) < FRIENDS) else { return };
+        let of_a_partner = |i: &u8| g.owners[*i as usize] != OURS && ours(g.owners[*i as usize]);
+        let Some(place) = (0..PLACES.len() as u8).find(|i| of_a_partner(i) && from_edge(*i, pos) < FRIENDS) else { return };
         let side = self.p.side_of(who);
         if side == 0 {
             return;
@@ -641,10 +660,12 @@ impl Mod {
         }
     }
 
-    fn marks_now(&self) -> Vec<Mark> {
+    /// Inside a place of the gang the map shows its rooms: the crown and the ones who are not there in person would be in the
+    /// middle of them.
+    fn marks_now(&self, inside: Option<usize>) -> Vec<Mark> {
         let Some(g) = &self.gang else { return Vec::new() };
         // Where the icon of the game has the crown, it is the only one.
-        let alone = |i: &usize| g.owners[*i] == OURS && !self.official.keeps(*i);
+        let alone = |i: &usize| g.owners[*i] == OURS && inside != Some(*i) && !self.official.keeps(*i);
         let mut v: Vec<Mark> = (0..PLACES.len()).filter(alone)
             .map(|i| Mark { key: i as u32, look: Look::Crown, pos: turf::door(i as u8), name: card(g, i as u8).whole() }).collect();
         if let Some(a) = g.attack {
@@ -659,7 +680,13 @@ impl Mod {
         v.extend(self.crew.along(&self.cast).filter_map(|(key, a)| {
             Some(Mark { key: 0x200 + key as u32, look: Look::Friend, pos: a.pos, name: g.crew[find(g, key)?].call().into() })
         }));
-        v.extend(self.crew.at_work(g, &self.cast).into_iter().filter_map(|(key, job, pos)| {
+        let is_seen = |key: u16, at: [f32; 3]| inside.is_none_or(|i| !turf::of_place(i as u8).holds(at)) || self.cast.get(Who::Member(key)).is_some();
+        // Over the crown they would only keep the pointer away from it, and from the card of the place.
+        let is_apart = |at: [f32; 3]| (0..PLACES.len()).filter(|i| g.owners[*i] == OURS && inside != Some(*i)).all(|i| {
+            let crown = turf::door(i as u8);
+            (crown[0] - at[0]).hypot(crown[1] - at[1]) > OVER_THE_CROWN
+        });
+        v.extend(self.crew.at_work(g, &self.cast).into_iter().filter(|x| is_seen(x.0, x.2) && is_apart(x.2)).filter_map(|(key, job, pos)| {
             let m = &g.crew[find(g, key)?];
             Some(Mark { key: 0x200 + key as u32, look: Look::Work(job), pos, name: format!("{} · {}", m.call(), job_name(job)) })
         }));
@@ -704,7 +731,7 @@ impl Mod {
         }
     }
 
-    // The doors of the headquarters ------------------------------------------------------------------------------------
+    // The doors and the lights of the places of the gang ---------------------------------------------------------------
 
     fn tend_doors(&mut self, player: Player) {
         let Some(g) = &self.gang else { return };
@@ -712,11 +739,19 @@ impl Mod {
             Who::Member(key) => Some(Walker { pos: a.pos, follows: g.crew[find(g, key)?].follows }),
             _ => None,
         }).collect();
+        self.doors.close_halls(self.now, |q| turf::at(g, q).is_some());
         self.doors.tend(&self.p, self.now, player.h, player.pos, &g.doors, &walkers);
-        let area = turf::of_hq(g);
-        let looks = (self.idle() || self.menu.screen() == Some(Screen::Doors)) && self.war.is_none() && !player.driving && area.is_some_and(|a| a.holds(player.pos));
-        self.doors.look_for_bare(&self.p, self.now, player.h, player.pos, &g.doors, looks, |q| area.is_some_and(|a| a.holds(q)));
-        let lines = self.lines_here(player);
+        let area = turf::at(g, player.pos).map(|i| turf::of_place(i as u8));
+        let calm = (self.idle() || self.menu.screen() == Some(Screen::Doors)) && self.war.is_none() && area.is_some();
+        self.doors.look_for_bare(&self.p, self.now, player.h, player.pos, &g.doors, calm && !player.driving, |q| area.is_some_and(|a| a.holds(q)));
+        if calm {
+            let found = self.doors.survey(&self.p, self.now, player.h, player.pos, &g.doors, &g.plain, |q| area.is_some_and(|a| a.holds(q)));
+            self.give_keypads(found, player.pos);
+        }
+        let mut lines = self.lines_here(player);
+        if !lines.is_empty() && self.has_phone(player.h) {
+            lines.clear();
+        }
         if let Some(line) = self.lines.tend(&self.p, self.now, &lines) {
             self.use_door(line, player);
         }
@@ -724,13 +759,40 @@ impl Mod {
         self.tend_shock(player);
     }
 
-    /// What can be done with the door the player is at, in the order it shows.
+    /// With the phone in the hand of the player, their keys are for what it shows, also in the apps of the game and of others.
+    fn has_phone(&self, who: Id) -> bool {
+        self.p.phone_open() || in_hand(&self.p, who)
+    }
+
+    /// The doors to the street come with a keypad, and locked. The code is chosen the first time somebody needs it.
+    fn give_keypads(&mut self, found: Vec<Untouched>, pos: V3) {
+        let Some(g) = &mut self.gang else { return };
+        for Untouched { leaf: l, was_locked, inside, twin } in found {
+            if [l.door, twin].iter().any(|d| g.plain.contains(&Door::mark(*d))) {
+                continue;
+            }
+            let door = Door { id: l.door, pos: l.pos, heading: l.heading, width: l.width, open: false, faces_out: inside.map_or_else(|| l.faces_out(&self.p, &[], pos), |q| !l.is_faced(q)), was_free: !was_locked, by: 0 };
+            if g.fit(door) {
+                self.p.log_line(&format!("a keypad of its own for door {:016X} at {:.2}, {:.2}, {:.2}; it was locked: {was_locked}", l.door, l.pos[0], l.pos[1], l.pos[2]));
+                self.doors.soon();
+                (self.save_at, self.props_due, self.repaint) = (0.0, 0.0, true);
+            }
+        }
+    }
+
+    /// What can be done with the door or the switch the player is at, in the order it shows.
     fn lines_here(&self, player: Player) -> Vec<(Line, &'static str)> {
         let Some(g) = &self.gang else { return Vec::new() };
         if !self.idle() || self.is_releasing || self.war.is_some() || player.driving || self.focus.is_showing() || self.shock.is_some() {
             return Vec::new();
         }
-        let Some((n, l)) = self.doors.at(player.pos) else { return Vec::new() };
+        let at_door = self.doors.at(player.pos);
+        if let Some((place, far)) = switch_near(g, player.pos).filter(|s| at_door.is_none_or(|(_, l)| s.1 < l.away(player.pos))) {
+            let at_piece = furniture::closest(g, player.pos).is_some_and(|x| x.1 < AT_PIECE && x.1 < far);
+            let text = if g.is_lit(place) { t("Turn the lights off") } else { t("Turn the lights on") };
+            return if at_piece || self.lit.is_some() || self.to_fit(g, player.pos).is_some() { Vec::new() } else { vec![(Line::Lights(place), text)] };
+        }
+        let Some((n, l)) = at_door else { return Vec::new() };
         let Some(d) = g.doors.get(n) else { return Vec::new() };
         let at_piece = furniture::closest(g, player.pos).is_some_and(|(_, far)| far < AT_PIECE && far < l.away(player.pos));
         if at_piece || self.to_fit(g, player.pos).is_some() {
@@ -751,7 +813,14 @@ impl Mod {
     /// a code to open it.
     pub(crate) fn use_door(&mut self, line: Line, player: Player) {
         let Some(g) = &mut self.gang else { return };
-        let (Line::Open(i) | Line::KeepOpen(i) | Line::KeepClosed(i) | Line::TakeOff(i)) = line;
+        let (Line::Open(i) | Line::KeepOpen(i) | Line::KeepClosed(i) | Line::TakeOff(i) | Line::Lights(i)) = line;
+        if line == Line::Lights(i) {
+            g.switch_lights(i);
+            self.lights.soon();
+            self.p.log_line(&format!("a switch at {}: lights {}", PLACES[i as usize].name, if g.is_lit(i) { "on" } else { "off" }));
+            (self.save_at, self.repaint) = (0.0, true);
+            return;
+        }
         let n = i as usize;
         let Some(d) = g.doors.get(n).copied() else { return };
         let outside = self.doors.is_outside(&g.doors, n, player.pos);
@@ -767,6 +836,7 @@ impl Mod {
                 }
                 return;
             }
+            Line::Lights(_) => return,
         };
         let locked = outside && !d.open && !self.doors.lets_through(n);
         let without_code = then == Then::KeepClosed && g.code.is_none();
@@ -850,6 +920,9 @@ impl Mod {
             return (false, t("There is no wall next to this door for a keypad"));
         };
         let l = b.leaf;
+        if g.doors.iter().any(|d| d.id == l.door) {
+            return (false, t("Not now"));
+        }
         self.p.log_line(&format!("a keypad for door {:016X} at {:.2}, {:.2}, {:.2}; it was locked: {}", l.door, l.pos[0], l.pos[1], l.pos[2], b.is_locked));
         let ours: Vec<V3> = g.placed().map(|(_, s)| [s.x, s.y, s.z]).collect();
         // The first one starts over with the code.
@@ -857,9 +930,12 @@ impl Mod {
             g.code = None;
         }
         // Until somebody says otherwise, anyone goes through.
-        g.doors.push(Door {
+        let fits = g.fit(Door {
             id: l.door, pos: l.pos, heading: l.heading, width: l.width, open: true, faces_out: l.faces_out(&self.p, &ours, pos), was_free: !b.is_locked, by: self.p.character(),
         });
+        if !fits {
+            return (false, t("This place already has twelve"));
+        }
         let first = g.code.is_none();
         if first {
             self.choosing = Some((g.doors.len() as u8 - 1, self.now));

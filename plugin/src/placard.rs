@@ -71,6 +71,18 @@ const NONE: u32 = 0x717F_A2B8;
 const CARD: u32 = 0x5993_81D5;
 const PICTURE: u64 = 0x38;
 const NAME: u64 = 0x50;
+/// What the game asks for or warns about under the rest of the card: here, that who lived there was sent away for some days.
+/// The key of the field of the card (`_requirementList`), the number of the kind of a list, and where a list has how many
+/// things there are in it, followed by how many times it changed.
+const ASKS: u32 = 0x702B_7C19;
+const LIST: u32 = 0x847B_8FC4;
+const COUNT: u64 = 0x10;
+/// More things than any card has.
+const MANY: u32 = 64;
+/// Where the game has the fields of each kind of thing of the scripts, from its start, and where that points to.
+const KINDS: [u64; 2] = [0x9E2_4DB0, 0x745_5FF0];
+/// How many times the place of the list is looked for, and that it is not there.
+const LOOKS: u32 = 5;
 
 /// What the function of the game reads, from any of its threads.
 pub struct Board {
@@ -85,6 +97,13 @@ pub struct Board {
     /// The name of a place of the gang was just made, and the card on the screen is of one.
     named: AtomicBool,
     is_ours: AtomicBool,
+    /// Where the game starts, or zero; where a card has the list of what it asks, or zero; and how many times that was looked for.
+    base: AtomicU64,
+    asks: AtomicU64,
+    looks: AtomicU32,
+    /// How many things were taken out of the list since the last name came, and how many in all.
+    taken: AtomicU32,
+    taken_in_all: AtomicU32,
 }
 
 /// Safe for any address.
@@ -92,29 +111,110 @@ fn u64_at(pos: u64) -> Option<u64> {
     let mut b = [0; 8];
     (pos > 0xFFFF && pos % 8 == 0 && (crate::window::ACTUAL.memory)(pos, &mut b)).then(|| u64::from_le_bytes(b))
 }
+fn is_a(kind: u32, pos: u64) -> bool {
+    u64_at(pos).and_then(|kind| u64_at(kind + 0x18)).is_some_and(|n| n as u32 == kind)
+}
 fn is_card(pos: u64) -> bool {
-    u64_at(pos).and_then(|kind| u64_at(kind + 0x18)).is_some_and(|n| n as u32 == CARD)
+    is_a(CARD, pos)
+}
+/// Goes through a table of the game: groups of 16 marks, with 0x80 in the empty ones, and of the 16 things they are of. The
+/// answer is the first one with this number at its start.
+fn in_table<const SIZE: usize>(groups: u32, start: u64, number: u32) -> Option<[u8; SIZE]> {
+    let size = 16 + 16 * SIZE as u64;
+    for group in (0..groups.min(4096) as u64).map(|i| start + i * size) {
+        let mut marks = [0; 16];
+        if !(crate::window::ACTUAL.memory)(group, &mut marks) {
+            return None;
+        }
+        for i in (0..16).filter(|i| marks[*i as usize] < 0x80) {
+            let mut thing = [0; SIZE];
+            if (crate::window::ACTUAL.memory)(group + 16 + i * SIZE as u64, &mut thing) && thing[..4] == number.to_le_bytes() {
+                return Some(thing);
+            }
+        }
+    }
+    None
+}
+/// Where the things of this kind have this field, from their start.
+fn place_of(kinds: u64, kind: u32, field: u32) -> Option<u64> {
+    let kind: [u8; 0x10] = in_table(u64_at(kinds + 0x10)? as u32, u64_at(kinds + 0x20)?, kind)?;
+    let fields = u64::from_le_bytes(kind[8..].try_into().ok()?);
+    let field: [u8; 0x20] = in_table(u64_at(fields)? as u32, u64_at(fields + 0x10)?, field)?;
+    let at = u32::from_le_bytes(field[0x10..0x14].try_into().ok()?) as u64;
+    // What every thing starts with is not counted.
+    (at % 8 == 0 && at < 0x1000).then_some(at + 8)
 }
 
 impl Board {
     fn new() -> Self {
-        Board { ours: AtomicU64::new(0), keys: std::array::from_fn(|_| std::array::from_fn(|_| AtomicU32::new(0))), card: AtomicU64::new(0), crown: AtomicU64::new(0), theirs: AtomicU64::new(0), named: AtomicBool::new(false), is_ours: AtomicBool::new(false) }
+        Board { ours: AtomicU64::new(0), keys: std::array::from_fn(|_| std::array::from_fn(|_| AtomicU32::new(0))), card: AtomicU64::new(0), crown: AtomicU64::new(0), theirs: AtomicU64::new(0), named: AtomicBool::new(false), is_ours: AtomicBool::new(false),
+            base: AtomicU64::new(0), asks: AtomicU64::new(0), looks: AtomicU32::new(0), taken: AtomicU32::new(0), taken_in_all: AtomicU32::new(0) }
+    }
+    /// Where a card has the list of what it asks. The scripts only tell the game about it when they first make one.
+    fn asks_at(&self) -> Option<u64> {
+        let known = self.asks.load(Relaxed);
+        if known != 0 {
+            return Some(known);
+        }
+        let base = self.base.load(Relaxed);
+        if base == 0 || self.looks.load(Relaxed) >= LOOKS {
+            return None;
+        }
+        self.looks.fetch_add(1, Relaxed);
+        let kinds = u64_at(base + KINDS[0]).filter(|k| *k == base + KINDS[1])?;
+        let at = place_of(kinds, CARD, ASKS)?;
+        self.asks.store(at, Relaxed);
+        Some(at)
+    }
+    /// The list of a card of the gang is empty. The one of the others is as the game made it, even if it came before the name.
+    /// The answer is its field, when it changed.
+    fn tend_asks(&self, card: u64) -> Option<u64> {
+        let field = card + self.asks_at()?;
+        let list = u64_at(field).filter(|l| is_a(LIST, *l))?;
+        let now = u64_at(list + COUNT)?;
+        let (count, changes) = (now as u32, (now >> 32) as u32);
+        let should = if self.is_ours.load(Relaxed) {
+            if count == 0 || count > MANY {
+                return None;
+            }
+            self.taken.store(count, Relaxed);
+            self.taken_in_all.fetch_add(count, Relaxed);
+            0
+        } else {
+            let taken = self.taken.swap(0, Relaxed);
+            if taken == 0 || count != 0 {
+                return None;
+            }
+            taken
+        };
+        // Only the two numbers of the list: what is in it stays where the scripts put it.
+        unsafe { *((list + COUNT) as *mut u64) = (changes.wrapping_add(1) as u64) << 32 | should as u64 };
+        Some(field)
     }
     /// A field of some screen changed. When it is of the card, the picture at the top is the crown while the name is of a place
-    /// of the gang, whichever of the two comes first. The answer is another field that changed with it.
-    fn changed(&self, field: u64) -> Option<u64> {
+    /// of the gang, whichever of the two comes first, and nothing is asked under it. The answer is the other fields that
+    /// changed with it.
+    fn changed(&self, field: u64) -> [Option<u64>; 2] {
         // Nothing is looked at until a card of the gang comes up.
         if !self.named.load(Relaxed) && !self.is_ours.load(Relaxed) {
-            return None;
+            return [None; 2];
         }
         if is_card(field.wrapping_sub(PICTURE)) {
             self.paint(field);
         } else if is_card(field.wrapping_sub(NAME)) {
-            self.is_ours.store(self.named.swap(false, Relaxed), Relaxed);
-            let picture = field - NAME + PICTURE;
-            return self.paint(picture).then_some(picture);
+            let is_ours = self.named.swap(false, Relaxed);
+            self.is_ours.store(is_ours, Relaxed);
+            let (card, picture) = (field - NAME, field - NAME + PICTURE);
+            let asks = self.tend_asks(card);
+            if is_ours {
+                self.taken.store(0, Relaxed);
+            }
+            return [self.paint(picture).then_some(picture), asks];
+        } else if self.is_ours.load(Relaxed) && self.asks_at().is_some_and(|at| is_card(field.wrapping_sub(at))) {
+            // The caller tells the game about this one.
+            self.tend_asks(field - self.asks.load(Relaxed));
         }
-        None
+        [None; 2]
     }
     fn paint(&self, picture: u64) -> bool {
         let (Some(now), crown) = (u64_at(picture), self.crown.load(Relaxed)) else { return false };
@@ -199,12 +299,10 @@ extern "C" fn told(field: u64) {
     let go: Told = unsafe { std::mem::transmute(ORIGINAL_TOLD.load(Acquire)) };
     #[cfg(feature = "rehearsal")]
     let since = std::time::Instant::now();
-    let also = unsafe { SHOWN.load(Acquire).as_ref() }.and_then(|b| b.changed(field));
+    let also = unsafe { SHOWN.load(Acquire).as_ref() }.map_or([None; 2], |b| b.changed(field));
     #[cfg(feature = "rehearsal")]
     crate::probe::told(since);
-    if let Some(also) = also {
-        go(also);
-    }
+    also.into_iter().flatten().for_each(|f| go(f));
     go(field)
 }
 
@@ -232,6 +330,7 @@ impl Placards {
     /// the cards stay as they are.
     pub fn listen(&mut self, p: &Bridge) {
         SHOWN.store(self.board as *const Board as *mut Board, Release);
+        self.board.base.store(p.game_base(), Relaxed);
         let start = [0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x38];
         let texts = unsafe { p.hook(0x175_93E0, words as *const c_void, &ORIGINAL, &start) };
         self.is_on = texts == Some(0);
@@ -266,6 +365,11 @@ impl Placards {
             return;
         }
         self.due = now + EACH;
+        if self.board.taken_in_all.load(Relaxed) != 0 {
+            p.log_once(0x8C5, &format!("the cards of the gang ask for nothing: their list is at {:X}, and had {} lines", self.board.asks.load(Relaxed), self.board.taken_in_all.load(Relaxed)));
+        } else if self.board.looks.load(Relaxed) >= LOOKS && self.board.asks.load(Relaxed) == 0 {
+            p.log_once(0x8C4, "the list of what a card asks was not found: it stays as the game has it");
+        }
         let mut ours = 0u64;
         for i in (0..PLACES.len()).filter(|i| with_card(*i)) {
             let Some(g) = g else { break };
@@ -344,6 +448,83 @@ mod tests {
         // A card with nothing about the place.
         assert_eq!(ask(&[HEARD[0], 0x6FA2_E52A, 0x11FD_5156]), [of(Name), of(Safety), None]);
         assert_eq!(ask(&[HEARD[0], 0x11FD_5156]), [of(Name), None]);
+    }
+
+    /// A table of the game, with its things in the second group and what is left of another in the first.
+    fn table<const SIZE: usize>(things: &[[u8; SIZE]]) -> Vec<u64> {
+        let size = 16 + 16 * SIZE;
+        let mut b = vec![0x80u8; 2 * size];
+        b[16..16 + SIZE].copy_from_slice(&things[0]);
+        for (i, x) in things.iter().enumerate() {
+            b[size + 3 * i] = 7;
+            let at = size + 16 + 3 * i * SIZE;
+            b[at..at + SIZE].copy_from_slice(x);
+        }
+        b.chunks(8).map(|c| u64::from_le_bytes(c.try_into().unwrap())).collect()
+    }
+    fn a_field(key: u32, at: u32) -> [u8; 0x20] {
+        let mut f = [0; 0x20];
+        f[..4].copy_from_slice(&key.to_le_bytes());
+        f[0x10..0x14].copy_from_slice(&at.to_le_bytes());
+        f
+    }
+
+    #[test]
+    fn the_place_of_a_field_comes_from_the_game() {
+        let fields = table(&[a_field(0x1610_352B, 0x10), a_field(ASKS, 0x68), a_field(0x99, 0x13)]);
+        let of_card = [2u64, 0, fields.as_ptr() as u64];
+        let kind = |n: u32, at: u64| { let mut k = [0; 0x10]; k[..4].copy_from_slice(&n.to_le_bytes()); k[8..].copy_from_slice(&at.to_le_bytes()); k };
+        let all = table(&[kind(5, 0), kind(CARD, of_card.as_ptr() as u64)]);
+        let kinds = [0u64, 0, 2, 0, all.as_ptr() as u64];
+        let at = |kind, field| place_of(kinds.as_ptr() as u64, kind, field);
+        assert_eq!((at(CARD, ASKS), at(CARD, 0x99), at(CARD, 0x98), at(5, ASKS), at(6, ASKS)), (Some(0x70), None, None, None, None));
+        assert_eq!(place_of(0x7FFF_0000_0010, CARD, ASKS), None);
+    }
+
+    /// The game warns under the card that who lived there was sent away. A place of the gang has nobody to come back.
+    #[test]
+    fn a_card_of_the_gang_asks_for_nothing_and_the_others_keep_what_they_ask() {
+        const AT: usize = 14;
+        let (kind, list_kind, other_kind) = ([0u64, 0, 0, CARD as u64], [0u64, 0, 0, LIST as u64], [0u64, 0, 0, 0x1234]);
+        let mut list = [list_kind.as_ptr() as u64, 0x7777, 0, 0xEEEE];
+        let mut card = [0u64; 40];
+        (card[0], card[AT]) = (kind.as_ptr() as u64, list.as_ptr() as u64);
+        let (card, list) = (card.as_mut_ptr(), list.as_mut_ptr());
+        let read = |n: usize| unsafe { std::ptr::read_volatile(list.add(n)) };
+        let put = |n: u32| unsafe { std::ptr::write_volatile(list.add(2), 40u64 << 32 | n as u64) };
+        let field = |n: usize| unsafe { card.add(n) } as u64;
+        let b = board();
+        b.asks.store(AT as u64 * 8, Relaxed);
+        for list_first in [false, true, true, false] {
+            for (is_ours, n) in [(true, 1), (true, 2), (false, 1), (false, 3), (true, 1), (true, 0), (false, 0)] {
+                let give = || { put(n); b.changed(field(AT)) };
+                if list_first {
+                    give();
+                }
+                b.answer(7, if is_ours { HEARD[0] } else { 0x9A96_55F2 });
+                let also = b.changed(field(10));
+                if !list_first {
+                    assert_eq!(give(), [None; 2]);
+                }
+                assert_eq!(read(2) as u32, if is_ours { 0 } else { n }, "{list_first} {is_ours} {n}: {also:?}");
+                assert!(read(0) == list_kind.as_ptr() as u64 && read(1) == 0x7777 && read(3) == 0xEEEE);
+            }
+        }
+        // Something else where the list should be, or a number no list has.
+        b.answer(7, HEARD[0]);
+        b.changed(field(10));
+        for (k, n) in [(other_kind.as_ptr() as u64, 1), (list_kind.as_ptr() as u64, 5000)] {
+            unsafe { std::ptr::write_volatile(list, k) };
+            put(n);
+            b.changed(field(AT));
+            assert_eq!(read(2) as u32, n);
+        }
+        // Where the list is was never found.
+        unsafe { std::ptr::write_volatile(list, list_kind.as_ptr() as u64) };
+        b.asks.store(0, Relaxed);
+        put(1);
+        (0..9).for_each(|_| _ = b.changed(field(AT)));
+        assert_eq!(read(2) as u32, 1);
     }
 
     #[test]

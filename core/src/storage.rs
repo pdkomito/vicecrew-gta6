@@ -1,11 +1,12 @@
 //! What goes into the game's save: a short text, one subject per line. What does not read whole is refused, and the
-//! mod does not write over it. The last line, of the doors, is only there for who has a keypad: the saves from before do
-//! not have it. The headquarters could once be in a home of the player: such a save reads without one. And all the gang
+//! mod does not write over it. The last line, of the doors and the lights, is only there for who has any of it to tell: the
+//! saves from before do not have it. The headquarters could once be in a home of the player: such a save reads without one. And all the gang
 //! kept was once in one stash, with one workbench: they become the first shelf, with the drums next to it, and the bench.
 
 use crate::data::*;
 use crate::gang::*;
 use crate::places::PLACES;
+use crate::turf;
 
 const HEADER: &str = "vicecrew 1";
 /// What VISE keeps for each name.
@@ -43,13 +44,17 @@ pub fn write_text(g: &Gang) -> String {
         joined(crew, " "),
         joined(g.rides.iter().map(|r| format!("{}:{}", r.ride, spot_text(r.spot))), " "),
     ];
-    if g.code.is_some() || !g.doors.is_empty() {
+    // Away from the headquarters, a door as it came is found again when the player gets there.
+    let home = turf::of_hq(g);
+    let kept: Vec<&Door> = g.doors.iter().filter(|d| !d.is_as_given() || home.is_some_and(|h| h.holds(d.pos))).collect();
+    if g.code.is_some() || !kept.is_empty() || !g.plain.is_empty() || g.dark != 0 || g.knows_page {
         let code = g.code.map_or("-".into(), |c| c.to_string());
-        let doors = g.doors.iter().map(|d| {
+        let marks = g.plain.iter().map(|m| format!("!{m:X}")).chain((g.dark != 0).then(|| format!("~{:X}", g.dark))).chain(g.knows_page.then(|| "+".into()));
+        let doors = kept.into_iter().map(|d| {
             let by = if d.by == 0 { String::new() } else { format!(",{:X}", d.by) };
             format!("{:X},{:.2},{:.2},{:.2},{:.3},{:.2},{}{}{}{by}", d.id, d.pos[0], d.pos[1], d.pos[2], d.heading, d.width, d.open as u8, d.faces_out as u8, d.was_free as u8)
         });
-        lines.push(joined(std::iter::once(code).chain(doors), " "));
+        lines.push(joined(std::iter::once(code).chain(doors).chain(marks), " "));
     }
     lines.join("\n")
 }
@@ -238,9 +243,19 @@ pub fn read_from(data: &[u8]) -> Option<Gang> {
             "-" => None,
             c => Some(c.parse().ok().filter(|c| *c < 10u16.pow(CODE_LENGTH as u32))?),
         };
-        g.doors = parts.map(read_door).collect::<Option<_>>()?;
+        for part in parts {
+            if let Some(mark) = part.strip_prefix('!') {
+                g.plain.push(u32::from_str_radix(mark, 16).ok()?);
+            } else if let Some(dark) = part.strip_prefix('~') {
+                g.dark = u64::from_str_radix(dark, 16).ok().filter(|d| *d != 0 && d >> PLACES.len() == 0)?;
+            } else if part == "+" {
+                g.knows_page = true;
+            } else {
+                g.doors.push(read_door(part)?);
+            }
+        }
     }
-    let fits = g.doors.len() <= DOORS_MAX;
+    let fits = g.doors.len() <= DOORS_MAX && g.plain.len() <= PLAIN_MAX;
     if in_a_home {
         // What was placed there has to be placed again.
         (g.things, g.gate) = ([None; THINGS], None);
@@ -283,10 +298,11 @@ mod tests {
         let m = Member { name: 25, look: 11, job: Job::Guard, weapon: Some(11), vest: true, xp: 65_535, loyalty: 100, hurt: 720, follows: true, outfit: u32::MAX };
         g.crew = vec![m; CREW_MAX];
         g.code = Some(9999);
+        (g.plain, g.dark, g.knows_page) = (vec![u32::MAX; PLAIN_MAX], (1 << PLACES.len()) - 1, true);
         g.doors = vec![Door { id: u64::MAX, pos: [-12_345.67, -12_345.67, 1_234.56], heading: 6.283, width: -1.25, open: true, faces_out: true, was_free: true, by: u32::MAX }; DOORS_MAX];
         g.stock = Stock { material: 240, goods: [240; 3], guns: [255; 12], vests: 255, medkits: 255 };
         let text = write_text(&g);
-        assert!(text.len() < LIMIT * 2 / 3, "{} bytes", text.len());
+        assert!(text.len() < LIMIT * 7 / 8, "{} bytes", text.len());
         assert_eq!(read_from(text.as_bytes()), Some(g));
     }
 
@@ -307,8 +323,8 @@ mod tests {
         assert_eq!(text.lines().count(), 12, "nothing new for who has no keypad: the versions of before read it too");
         assert_eq!(read_from(text.as_bytes()), Some(g.clone()));
         g.code = Some(74);
-        g.doors = vec![Door { id: 0x6812_AB5A_722A_B8AD, pos: [-475.31, 1230.96, 7.09], heading: 2.356, width: 1.1, open: false, faces_out: true, was_free: false, by: 0 }];
-        let of_before = format!("{text}\n74 6812AB5A722AB8AD,-475.31,1230.96,7.09,2.356,1.10,010");
+        g.doors = vec![Door { id: 0x6812_AB5A_722A_B8AD, pos: [-475.31, 1230.96, 7.09], heading: 2.356, width: 1.1, open: true, faces_out: true, was_free: false, by: 0 }];
+        let of_before = format!("{text}\n74 6812AB5A722AB8AD,-475.31,1230.96,7.09,2.356,1.10,110");
         assert_eq!(write_text(&g), of_before);
         assert_eq!(read_from(of_before.as_bytes()), Some(g.clone()), "nobody is known to have put it there");
         g.doors[0].by = 0x6B8B_4567;
@@ -319,6 +335,32 @@ mod tests {
         }
         let nine = " A,1,2,3,4,1,010".repeat(DOORS_MAX + 1);
         assert_eq!(read_from(format!("{text}\n74{nine}").as_bytes()), None);
+    }
+
+    #[test]
+    fn only_what_somebody_changed_away_from_home_is_written() {
+        let mut g = full();
+        let (home, away) = (g.hq.unwrap().place, g.owners.iter().enumerate().position(|(i, o)| *o == OURS && i as u8 != g.hq.unwrap().place).unwrap() as u8);
+        let at = |place: u8, id: u64, open: bool| {
+            let c = turf::of_place(place).center;
+            Door { id, pos: [(c[0] * 100.0).round() / 100.0, (c[1] * 100.0).round() / 100.0, (c[2] * 100.0).round() / 100.0], heading: 1.5, width: 1.1, open, faces_out: true, was_free: false, by: 0 }
+        };
+        g.doors = vec![at(home, 1, false), at(away, 2, false), at(away, 3, true)];
+        (g.plain, g.dark) = (vec![0xAB, u32::MAX], 1 << away | 1);
+        let read = read_from(write_text(&g).as_bytes()).unwrap();
+        assert_eq!(read.doors.iter().map(|d| d.id).collect::<Vec<_>>(), [1, 3], "the other one is found again there");
+        assert_eq!((&read.plain, read.dark, read.is_lit(away), read.is_lit(home)), (&g.plain, g.dark, false, true));
+        // With only the lights to tell, or only that the player knows the page of the app.
+        (g.code, g.doors, g.plain) = (None, Vec::new(), Vec::new());
+        let text = write_text(&g);
+        assert_eq!(read_from(text.as_bytes()), Some(g.clone()));
+        (g.dark, g.knows_page) = (0, true);
+        assert_eq!(read_from(write_text(&g).as_bytes()), Some(g));
+        let before = text.rsplit_once('\n').unwrap().0;
+        for bad in ["- ~", "- ~0", "- ~10000000000", "- ~X", "- !", "- !100000000", "- !X", "- ?1", "- +1", "~1"] {
+            assert_eq!(read_from(format!("{before}\n{bad}").as_bytes()), None, "{bad:?}");
+        }
+        assert_eq!(read_from(format!("{before}\n-{}", " !1".repeat(PLAIN_MAX + 1)).as_bytes()), None);
     }
 
     /// One stash and one workbench: the first versions had nothing else.

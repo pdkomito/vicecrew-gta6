@@ -5,6 +5,7 @@ use crate::data::*;
 use crate::districts::district;
 use crate::gang::*;
 use crate::keypad::{Keypad, Then, Tried, ENTER, ERASE};
+use crate::lamps::LAMPS;
 use crate::lang::{capital, lang, n, place, plural, t};
 use crate::news::{dollars, job_does, job_name, Line, News, KEEPS};
 use crate::places::PLACES;
@@ -122,6 +123,8 @@ pub enum Request {
     Renamed,
     /// An order given in the group, already followed.
     Ordered(Order),
+    /// A place that is not of the gang anymore.
+    Left(u8),
     /// There is no gang anymore: it starts from the beginning.
     Disbanded,
     /// A keypad on the door next to the player.
@@ -177,6 +180,8 @@ pub enum Act {
     BuyPlace(u8),
     Attack(u8),
     MakeHq(u8),
+    /// The place stops being of the gang.
+    Leave(u8),
     TakeGun(u8),
     Bandage,
     /// A keypad on the door next to the player.
@@ -189,6 +194,8 @@ pub enum Act {
     Turn(u8),
     RemoveDoor(u8),
     ForgetCode,
+    /// The lights of the place, on or off.
+    Lights(u8),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -880,14 +887,16 @@ impl Menu {
             Row::new(t("Choose the place"), Act::Full(Screen::Places)).note(t("The 40 places on the map, with photos")),
             Row::new(t("Furniture"), Act::Go(Screen::Furniture)).value(format!("{} / {}", g.placed().count(), g.furniture().count())).note(t("Each thing the gang keeps has its own")).unless(far.0, far.1),
             Row::new(t("Guards stay where I am"), Act::GateHere).value(Self::placed(g.gate)).unless(far.0, far.1).unless(away_now.0, away_now.1),
-            Row::new(t("Doors"), Act::Go(Screen::Doors)).value(match g.doors.len() {
+            Row::new(t("Doors"), Act::Go(Screen::Doors)).value(match self.doors_here(g).count() {
                 0 => t("No keypad").into(),
                 n => plural("{n} keypad|{n} keypads", n),
             }).unless(far.0, far.1),
             Row::new(t("Name"), Act::Go(Screen::Name)).value(g.call()),
             Row::new(t("Color"), Act::Color).value(t(COLORS[g.color as usize].0)).adjusts().color(g.rgb()),
-            Row::new(t("Disband the gang"), Act::Disband).note(t("Everything is lost. For when a new story begins")),
         ];
+        rows.extend(self.place_here(g).and_then(|i| Self::lights_row(g, i)));
+        rows.extend(g.hq.map(|h| Self::leave_row(g, h.place)));
+        rows.push(Row::new(t("Disband the gang"), Act::Disband).note(t("Everything is lost. For when a new story begins")));
         if let Some(h) = g.hq.filter(|_| !near) {
             rows.insert(0, Row::new(t("Show the way"), Act::Way(h.pos)).value(self.here.map_or(String::new(), |me| meters(away(h.pos, me.pos)))));
         }
@@ -912,18 +921,32 @@ impl Menu {
     fn state_of(d: &Door) -> &'static str {
         if d.open { t("Kept open") } else { t("Kept closed") }
     }
+    /// The place of the gang the player is at or, anywhere else, the headquarters.
+    fn place_here(&self, g: &Gang) -> Option<u8> {
+        self.here.and_then(|h| turf::at(g, h.pos)).map(|i| i as u8).or(g.hq.map(|h| h.place))
+    }
+    /// The doors of that place, each with its number in the list of the gang.
+    fn doors_here<'a>(&self, g: &'a Gang) -> impl Iterator<Item = (usize, &'a Door)> + 'a {
+        let area = self.place_here(g).map(turf::of_place);
+        g.doors.iter().enumerate().filter(move |(_, d)| area.is_some_and(|a| a.holds(d.pos)))
+    }
+    fn lights_row(g: &Gang, i: u8) -> Option<Row> {
+        let has_any = !LAMPS[i as usize].groups.is_empty();
+        has_any.then(|| Row::new(t("Lights"), Act::Lights(i)).value(if g.is_lit(i) { t("On") } else { t("Off") }).adjusts().note(t("The switches on its walls do the same")))
+    }
     fn doors(&self, g: &Gang) -> View {
         let code = g.code.map_or_else(|| t("Not chosen yet").into(), |c| format!("{c:0CODE_LENGTH$}"));
         let mut blocks = vec![toned(measure(t("Code"), code), Tone::Ours)];
-        if g.doors.is_empty() {
-            blocks.push(Block::Note(t("Go up to a locked door or to a garage of the headquarters: the button on it puts the keypad there.").into()));
-        }
-        let mut rows: Vec<Row> = g.doors.iter().enumerate().map(|(i, d)| {
-            let row = Row::new(Self::called(d, i), Act::Go(Screen::Door(i as u8))).value(Self::state_of(d));
+        blocks.extend(self.place_here(g).map(|i| measure(t("Place"), PLACES[i as usize].title())));
+        let mut rows: Vec<Row> = self.doors_here(g).enumerate().map(|(n, (i, d))| {
+            let row = Row::new(Self::called(d, n), Act::Go(Screen::Door(i as u8))).value(Self::state_of(d));
             if let Some(h) = self.here { row.note(tf!("{distance} from you", distance = meters(away(d.pos, h.pos)))) } else { row }
         }).collect();
-        rows.push(Row::new(t("Keypad on the door next to me"), Act::Fit).unless(g.doors.len() >= DOORS_MAX, t("The headquarters already has eight"))
-            .unless(!self.here.is_some_and(|h| h.at_door), t("Stand next to a door of the headquarters that has none")));
+        if rows.is_empty() {
+            blocks.push(Block::Note(t("The doors to the street come with a keypad: go up to them, and they show up here.").into()));
+        }
+        rows.push(Row::new(t("Keypad on the door next to me"), Act::Fit).unless(rows.len() >= DOORS_EACH, t("This place already has twelve"))
+            .unless(!self.here.is_some_and(|h| h.at_door), t("Stand next to a door to the street that has none")));
         rows.push(Row::new(t("Choose another code"), Act::ForgetCode).unless(g.code.is_none(), t("The next keypad you use asks for it"))
             .unless(!g.chooses_the_code(self.who()), t("Only who put the first keypad chooses the code")));
         View { title: t("Doors").into(), blocks, rows, ..Default::default() }
@@ -950,7 +973,8 @@ impl Menu {
             Row::new(t("Take the keypad off"), Act::RemoveDoor(i)).note(t("The door goes back to what it was")).unless(!d.is_of(self.who()), t("Only who put it there takes it off")),
         ];
         let blocks = vec![toned(measure(t("Now"), Self::state_of(d)), if d.open { Tone::Good } else { Tone::Ours })];
-        View { title: Self::called(d, i as usize), blocks, rows, ..Default::default() }
+        let n = self.doors_here(g).position(|x| x.0 == i as usize).unwrap_or(i as usize);
+        View { title: Self::called(d, n), blocks, rows, ..Default::default() }
     }
 
     // On the whole screen ----------------------------------------------------------------------------------------------
@@ -1017,8 +1041,11 @@ impl Menu {
         let (p, owner) = (&PLACES[i as usize], g.owners[i as usize]);
         let mut rows = Vec::new();
         match owner {
-            OURS => rows.push(Row::new(t("Make it the headquarters"), Act::MakeHq(i)).note(t("Furniture and guards have to be placed again"))
-                .unless(g.hq.is_some_and(|h| h.place == i), t("It already is"))),
+            OURS => {
+                rows.push(Row::new(t("Make it the headquarters"), Act::MakeHq(i)).note(t("Furniture and guards have to be placed again")).unless(g.hq.is_some_and(|h| h.place == i), t("It already is")));
+                rows.extend(Self::lights_row(g, i));
+                rows.push(Self::leave_row(g, i));
+            }
             LOCALS => rows.push(self.for_sale(g, t("Buy"), p.price, Act::BuyPlace(i))),
             o => rows.push(Row::new(t("Attack"), Act::Attack(i)).value(plural("{n} person|{n} people", g.force(o, i)))
                 .note(tf!("{gang} will not forget: -40 in the relation", gang = faction_name(o, "")))
@@ -1027,6 +1054,14 @@ impl Menu {
         }
         rows.push(Row::new(t("Show the way"), Act::Way(p.pos)).note(t("Marks the route on the map")));
         View { path: t("TERRITORIES").into(), title: p.title(), blocks: self.owner_blocks(g, i), rows, photo: Some((i, self.angle)), ..Default::default() }
+    }
+    /// The way back: the place is again what it was before the gang.
+    fn leave_row(g: &Gang, i: u8) -> Row {
+        let row = match g.hq.is_some_and(|h| h.place == i) {
+            true => Row::new(t("Abandon the headquarters"), Act::Leave(i)).note(t("It goes back to how it was. Cash, stock and crew stay with you")),
+            false => Row::new(t("Abandon this place"), Act::Leave(i)).note(t("It goes back to how it was, with its people. No money back")),
+        };
+        row.unless(g.attack.is_some_and(|a| a.here && a.place == i), t("There is already an attack going on"))
     }
     /// What is done right at a piece of furniture. Moving it is always the last thing.
     fn piece(&self, g: &Gang, thing: Thing) -> View {
@@ -1537,6 +1572,13 @@ impl Menu {
                     self.say(t("This is the headquarters now"), true);
                 }
             }
+            Act::Leave(i) => {
+                if self.is_sure(act) {
+                    g.abandon(i);
+                    self.say(t("It is not of the gang anymore"), true);
+                    return Some(Request::Left(i));
+                }
+            }
             Act::Attack(i) => return Some(Request::Attack(i)),
             Act::TakeGun(w) => {
                 let n = &mut g.stock.guns[w as usize];
@@ -1554,6 +1596,7 @@ impl Menu {
                 let d = g.doors.get_mut(i as usize)?;
                 d.open = !d.open;
             }
+            Act::Lights(i) => g.switch_lights(i),
             Act::Turn(i) => {
                 let d = g.doors.get_mut(i as usize)?;
                 d.faces_out = !d.faces_out;
@@ -1801,6 +1844,37 @@ pub mod tests {
         m.open(Screen::Place(36));
         m.press(Button::Accept, &mut g, &mut money);
         assert_eq!((g.hq.map(|h| h.place), g.owners[36], money.0), (Some(36), OURS, 10_000));
+    }
+
+    /// The way back of who regrets it: the place is what it was before, and what the gang keeps stays with it.
+    #[test]
+    fn a_place_can_be_abandoned_even_the_headquarters() {
+        let (mut g, mut money) = (full(), Money(500));
+        (g.owners[36], g.attack) = (OURS, Some(Attack { by: 0, place: 36, left: 30, here: true }));
+        let press = |m: &mut Menu, g: &mut Gang, money: &mut Money| {
+            m.stack.last_mut().unwrap().1 = m.rows(g).iter().position(|r| matches!(r.act, Act::Leave(_))).expect("there is a way out");
+            m.press(Button::Accept, g, money)
+        };
+        // Not in the middle of a fight for it, and never with a single press.
+        let mut m = opened(Screen::Place(36));
+        assert_eq!((press(&mut m, &mut g, &mut money), g.owners[36]), (None, OURS));
+        g.attack = Some(Attack { by: 0, place: 36, left: 30, here: false });
+        let before = g.clone();
+        assert_eq!((press(&mut m, &mut g, &mut money), &g), (None, &before));
+        assert_eq!(press(&mut m, &mut g, &mut money), Some(Request::Left(36)));
+        assert_eq!((g.owners[36], g.attack, g.hq, money.0), (PLACES[36].owner, None, before.hq, 500));
+        assert!(!m.rows(&g).iter().any(|r| matches!(r.act, Act::Leave(_))), "it is of someone else now");
+        // The headquarters, in its own page.
+        let mut m = opened(Screen::Base);
+        assert_eq!(press(&mut m, &mut g, &mut money), None);
+        assert_eq!(press(&mut m, &mut g, &mut money), Some(Request::Left(6)));
+        assert_eq!((g.hq, g.owners[6], g.placed().count(), g.gate, g.doors.len()), (None, PLACES[6].owner, 0, None, 0));
+        assert_eq!((g.cash, &g.stock, g.crew.len(), g.rides.len(), g.shelves), (before.cash, &before.stock, before.crew.len(), before.rides.len(), before.shelves));
+        assert!(g.can_make(g.makes as usize) && !m.rows(&g).iter().any(|r| matches!(r.act, Act::Leave(_))));
+        // Another place of the gang can be the next one at once.
+        let mut m = opened(Screen::Place(27));
+        m.press(Button::Accept, &mut g, &mut money);
+        assert_eq!(g.hq.map(|h| h.place), Some(27));
     }
 
     #[test]

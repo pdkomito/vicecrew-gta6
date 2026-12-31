@@ -15,6 +15,8 @@ use vicecrew_core::places::PLACES;
 const EACH: f64 = 1.0;
 /// Seconds between looks while an icon is being made again.
 const QUICK: f64 = 0.05;
+/// Seconds until what was just put on an icon can be read back.
+const SETTLES: f64 = 0.2;
 /// Seconds to wait for one to go away and for it to come back, and how long the crown has to be there for the new one to
 /// take it.
 const GOES: f64 = 1.5;
@@ -32,11 +34,15 @@ const NEAR: f32 = 15.0;
 /// Where the game keeps the icons of the map, from its start, and what says that one is of a ground.
 const POOL: u64 = 0x7BC_6828;
 const BY_GROUND: u64 = 0x7C_E900;
-/// Bytes of an icon, and the most of them that make sense.
+/// Bytes of an icon, where its figure is in them, and the most icons that make sense.
 const ICON: usize = 0x150;
+const FIGURE: usize = 0x100;
 const MOST: usize = 0x4000;
 /// The two styles of a hideout: the one with a ground and the one without.
 const STYLES: [u32; 2] = [0x50A1_2A3A, 0xF41D_8A37];
+/// What the game puts on the icon of a hideout that the player just emptied: the clock (`blip_overlay_clock`) with dull colors,
+/// and a mark that always comes with it. A place of the gang is not closed for some days.
+const CLOSED: [u32; 2] = [0x411A_3956, 0x5D1B_27CB];
 
 /// Where the icon of each place is: in the middle of the ground, from one side to the other, or at the shop that hides it.
 static SPOTS: LazyLock<[Option<[f32; 2]>; PLACES.len()]> = LazyLock::new(|| {
@@ -74,6 +80,7 @@ pub struct Dress {
 struct Found {
     number: i32,
     wears: Vec<u32>,
+    figure: u32,
 }
 
 /// The way to the icons. It only reads.
@@ -118,7 +125,7 @@ impl<'a> Pool<'a> {
         let place = SPOTS.iter().position(|s| s.is_some_and(|s| (s[0] - x).hypot(s[1] - y) < NEAR))?;
         let mut list = vec![0; u32_at(icon, 0x44).min(32) as usize * 4];
         let wears = if !list.is_empty() && self.p.read(u64_at(icon, 0x48), &mut list) { list.chunks(4).map(|c| u32_at(c, 0)).collect() } else { Vec::new() };
-        Some((place, Found { number, wears }))
+        Some((place, Found { number, wears, figure: u32_at(icon, FIGURE) }))
     }
     /// All of the places at once.
     fn all(&self) -> Option<[Option<Found>; PLACES.len()]> {
@@ -162,8 +169,9 @@ enum Step {
 pub struct Official {
     /// The number of the icon that has the crown, for each place.
     worn: [Option<i32>; PLACES.len()],
-    /// The style they have.
+    /// The style they have, and the crown.
     style: u32,
+    figure: u32,
     /// The places whose icon the mod took away.
     hidden: Vec<usize>,
     /// The places whose icon is or will be the game's.
@@ -181,14 +189,18 @@ pub struct Official {
     /// Another save came in, and some of its icons may already have the crown.
     strays: bool,
     look_at: f64,
+    /// Until then not even walking into a place makes the mod look at them.
+    settled_at: f64,
+    /// The place the player is in.
+    inside: Option<usize>,
 }
 
 impl Default for Official {
     fn default() -> Self {
         Official {
-            worn: [None; PLACES.len()], style: 0, hidden: Vec::new(), keeps: [false; PLACES.len()], tries: [0; PLACES.len()], gone: [false; PLACES.len()], gone_at: 0.0, step: Step::Rest,
+            worn: [None; PLACES.len()], style: 0, figure: 0, hidden: Vec::new(), keeps: [false; PLACES.len()], tries: [0; PLACES.len()], gone: [false; PLACES.len()], gone_at: 0.0, step: Step::Rest,
             batch: Vec::new(),
-            crowns: false, swapped: Vec::new(), strays: false, look_at: 0.0,
+            crowns: false, swapped: Vec::new(), strays: false, look_at: 0.0, settled_at: 0.0, inside: None,
         }
     }
 }
@@ -208,15 +220,32 @@ impl Official {
         self.worn[place].is_some()
     }
 
-    /// Leaves exactly these places as the gang's. Without a dress, or where the game does not have its icon ready, the icon goes
-    /// away.
-    pub fn sync(&mut self, p: &Bridge, now: f64, dress: Option<Dress>, ours: impl Fn(usize) -> bool) {
-        if self.step != Step::Rest || now < self.look_at {
+    /// Takes from an icon what says that the place is closed, and puts the crown on it by hand if it has another figure: the
+    /// game picks it again when it closes one, and not always the one of who has the place at the start of the story.
+    fn reopen(p: &Bridge, f: &Found, d: Dress) {
+        let closed: Vec<u32> = CLOSED.into_iter().filter(|c| f.wears.contains(c)).collect();
+        if closed.is_empty() && f.figure == d.figure {
             return;
         }
+        closed.iter().for_each(|c| p.icon_without(f.number, *c));
+        p.icon_figure(f.number, d.figure);
+        if closed.is_empty() {
+            p.log_once(0x8C6, &format!("an icon of the gang had the figure {:08X}: the crown is on it by hand", f.figure));
+        } else {
+            p.log_once(0x8C2, "the clock of an emptied hideout is off the icons of the gang");
+        }
+    }
+
+    /// Leaves exactly these places as the gang's. Without a dress, or where the game does not have its icon ready, the icon goes
+    /// away. So does the one of the place the player is in: the map shows the rooms there, with the icon in the middle of them.
+    pub fn sync(&mut self, p: &Bridge, now: f64, dress: Option<Dress>, inside: Option<usize>, ours: impl Fn(usize) -> bool) {
+        if self.step != Step::Rest || now < self.settled_at || now < self.look_at && self.inside == inside {
+            return;
+        }
+        self.inside = inside;
         self.look_at = now + EACH;
         let can: [bool; PLACES.len()] = std::array::from_fn(|i| {
-            ours(i) && dress.is_some() && PINS[i] != Pin::Nothing && self.tries[i] < TRIES && p.place_state(PLACES[i].id) == KNOWN
+            ours(i) && inside != Some(i) && dress.is_some() && PINS[i] != Pin::Nothing && self.tries[i] < TRIES && p.place_state(PLACES[i].id) == KNOWN
         });
         // The memory is only looked at when there is one of them.
         let pool = if self.strays || can.contains(&true) || self.worn.iter().any(Option::is_some) { Pool::open(p) } else { None };
@@ -239,7 +268,9 @@ impl Official {
                         }
                         if !f.wears.contains(&d.style) {
                             p.icon_with(f.number, d.style);
+                            self.settled_at = now + SETTLES;
                         }
+                        Self::reopen(p, &f, d);
                     }
                     None => {
                         self.worn[i] = None;
@@ -248,10 +279,11 @@ impl Official {
                 }
                 continue;
             }
-            if self.worn[i].is_some() {
+            if self.worn[i].is_some() && !(mine && inside == Some(i)) {
                 back.push(i);
                 continue;
             }
+            self.worn[i] = None;
             let hid = self.hidden.contains(&i);
             if !mine {
                 self.tries[i] = 0;
@@ -277,7 +309,7 @@ impl Official {
         wants.retain(|i| !self.gone[*i]);
         (0..PLACES.len()).for_each(|i| self.keeps[i] &= !self.gone[i] || self.worn[i].is_some());
         if let Some(d) = dress {
-            self.style = d.style;
+            (self.style, self.figure) = (d.style, d.figure);
         }
         if !back.is_empty() {
             self.make_again(p, now, back, None);
@@ -335,11 +367,17 @@ impl Official {
             Step::Taking(since) if now - since < TAKES => {}
             Step::Taking(_) => {
                 for i in std::mem::take(&mut self.batch) {
-                    let number = found.as_ref().and_then(|f| f[i].as_ref()).map(|f| f.number);
+                    let icon = found.as_ref().and_then(|f| f[i].as_ref());
+                    let number = icon.map(|f| f.number);
+                    // One that did not go away in time still has the crown of before.
+                    let has = icon.is_some_and(|f| f.wears.contains(&self.style));
                     if !self.crowns {
                         continue;
                     }
-                    let took = number.is_some_and(|n| p.icon_with(n, self.style));
+                    let took = has || number.is_some_and(|n| p.icon_with(n, self.style));
+                    if let (true, Some(f)) = (took, icon) {
+                        Self::reopen(p, f, Dress { style: self.style, figure: self.figure });
+                    }
                     p.log_once(0x8D0 + i as u64, &format!("the game's own icon of {} has the crown and the color of the gang: {took}", PLACES[i].name));
                     if took {
                         (self.worn[i], self.tries[i]) = (number, 0);
@@ -348,7 +386,7 @@ impl Official {
                     }
                 }
                 // What was just put on them is only there to read some frames from now.
-                (self.step, self.look_at) = (Step::Rest, now + EACH);
+                (self.step, self.look_at, self.settled_at) = (Step::Rest, now + EACH, now + SETTLES);
             }
         }
     }
@@ -369,6 +407,6 @@ impl Official {
     /// The game loaded another save some frames ago, and the icons with it. What the mod did in the meantime is on the new ones.
     pub fn forget(&mut self, p: &Bridge) {
         self.hidden.iter().chain(&self.batch).for_each(|i| p.hide_place(PLACES[*i].id, false));
-        *self = Official { swapped: std::mem::take(&mut self.swapped), style: self.style, strays: self.style != 0, ..Self::default() };
+        *self = Official { swapped: std::mem::take(&mut self.swapped), style: self.style, figure: self.figure, strays: self.style != 0, ..Self::default() };
     }
 }

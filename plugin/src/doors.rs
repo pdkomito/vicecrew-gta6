@@ -1,6 +1,6 @@
-//! The doors and garages of the headquarters. The ones with the gang's keypad next to them are kept open, and then anyone goes
-//! through, or kept closed: those lock as soon as they close, and only open when they are told to. How the doors work was
-//! tried in the game, at the apartment of Bayside.
+//! The doors and garages of the places of the gang. The ones to the street have its keypad next to them and are kept open, and
+//! then anyone goes through, or kept closed: those lock as soon as they close, and only open when they are told to. The ones
+//! between two rooms stay wide open. How the doors work was tried in the game, at the apartment of Bayside.
 //!
 //! The game has two kinds of doors that look the same. A false one is painted on a wall, so what tells them apart is a ray
 //! through the middle of it that only sees the map. It also locks its own doors again every time it loads the area, and
@@ -10,9 +10,11 @@
 use crate::bridge::{a, Aligned16, Bridge, Id, V3};
 use crate::prompts::distance;
 use crate::props::Prop;
+use crate::world::Kind;
 use std::f32::consts::PI;
 use vicecrew_core::gang::{Door, THINGS, WIDE};
 use vicecrew_core::keypad::{CAMERA, MIDDLE};
+use vicecrew_core::ways::{self, Way};
 
 pub const KEYPAD: &str = "prop_am_keypad_01a";
 /// The keypads among the props: after the furniture.
@@ -24,6 +26,14 @@ const LOOSE: i32 = 16;
 /// Meters from the player: where the doors are looked after, and where one without a keypad is looked for.
 const REACH: f32 = 25.0;
 const LOOKS: f32 = 3.0;
+/// The same for the doors that nobody touched yet: how often, and from how far.
+const SURVEYS: f64 = 1.0;
+const SEES: f32 = 12.0;
+/// Two leaves whose handles are this close are the two halves of one door.
+const TWINS: f32 = 0.3;
+/// A door that is still loading says it is none: what is not a door is asked again after this long, and the things next to
+/// each other at different times, up to twice as long.
+const AGAIN: f64 = 4.0;
 /// To how many sides of the player: a door in front of them takes more than one of these.
 const RAYS: usize = 16;
 /// How close the player is to the middle of a door that they can put a keypad on.
@@ -61,6 +71,10 @@ const TRIES: u8 = 5;
 /// Two equal props closer than this could be mixed up: the other side of the door is better.
 const APART: f32 = 0.7;
 
+/// Two of the signs the game keeps for each door.
+const LOCKED: i32 = 1;
+const STUCK: i32 = 0x20_0000;
+
 fn yes(c: Option<[u64; 4]>) -> bool {
     c.is_some_and(|c| c[0] as u32 & 0xFF != 0)
 }
@@ -73,18 +87,23 @@ impl Bridge {
         }
         self.invoke(0x00D3_1BCE_4663_9701, a().id(h)).map(|c| c[0]).filter(|n| *n != 0)
     }
-    /// The area of the door is loaded and it can move: before that, the game forgets what it is told.
-    fn door_is_here(&self, door: u64) -> bool {
-        yes(self.invoke(0xCFE5_547D_5366_60B1, a().u64(door)))
+    /// The body of the door is loaded: before that, the game forgets what it is told.
+    pub(crate) fn door_is_here(&self, door: u64) -> bool {
+        yes(self.invoke(0x03F7_02CB_2068_322B, a().u64(door)))
     }
-    fn door_is_locked(&self, door: u64) -> bool {
+    pub(crate) fn door_is_locked(&self, door: u64) -> bool {
         yes(self.invoke(0x3ADE_A79D_DF95_AD81, a().u64(door)))
     }
-    fn door_is_closed(&self, door: u64) -> bool {
+    pub(crate) fn door_is_closed(&self, door: u64) -> bool {
         yes(self.invoke(0xEEBA_5EB6_3ACE_1175, a().u64(door)))
     }
-    fn lock_door(&self, door: u64, locked: bool) {
-        self.invoke(0x3952_69F1_9E3F_424E, a().u64(door).b(true).i32(1).i32(locked as i32).i32(0));
+    /// The game holds it in place: it does not move, locked or not. In the places of the story it does so to every door as
+    /// soon as the area is loaded.
+    pub(crate) fn door_is_stuck(&self, door: u64) -> bool {
+        yes(self.invoke(0xB6A9_7E8E_E814_A32A, a().u64(door)))
+    }
+    fn lock_door(&self, door: u64, locked: bool, stuck: bool) {
+        self.invoke(0x3952_69F1_9E3F_424E, a().u64(door).b(true).i32(LOCKED | STUCK).i32(if locked { LOCKED } else { 0 } | if stuck { STUCK } else { 0 }).i32(0));
     }
     /// Opens or closes it, at the pace of someone doing it by hand.
     fn swing_door(&self, door: u64, open: bool) {
@@ -195,6 +214,28 @@ impl Leaf {
         }
         ours.iter().map(|q| self.out(*q)).find(|d| d.abs() > 0.3).map_or_else(|| self.is_faced(player), |d| d < 0.0)
     }
+    /// What it is for, as it stands closed. The ones the game itself has at each place are known; of any other, the street is
+    /// where there is no interior.
+    fn sort(&self, p: &Bridge, me: Id, h: Id) -> Sort {
+        let way = p.pos(h).and_then(ways::at);
+        if way == Some(Way::Fake) || !self.is_real(p, me) {
+            return Sort::Painted;
+        }
+        match way {
+            Some(Way::Street(inside)) => return Sort::Street(inside.map(|q| [q[0], q[1], self.pos[2]])),
+            Some(_) => return Sort::Hall,
+            None => {}
+        }
+        match SIDES.map(|s| p.interior_at(self.at(self.width / 2.0, s * 0.6, 1.0)) != 0) {
+            [true, true] => Sort::Hall,
+            [false, false] => Sort::Yard,
+            _ => Sort::Street(None),
+        }
+    }
+    /// The other half of the same door.
+    fn is_twin(&self, o: &Leaf) -> bool {
+        !self.is_garage() && !o.is_garage() && distance(self.at(self.width, 0.0, 0.0), o.at(o.width, 0.0, 0.0)) < TWINS
+    }
     fn read_from(p: &Bridge, h: Id) -> Option<Leaf> {
         let door = p.door_of(h)?;
         let [low, high] = p.corners(p.model_of(h))?;
@@ -222,7 +263,8 @@ impl Leaf {
         ((normal[0] * n[0] + normal[1] * n[1]) * side > 0.95 && depth.abs() < deepest).then_some(depth)
     }
     /// The keypad on this side: next to the handle if the wall is flat there, or next to the hinge.
-    fn pad(&self, p: &Bridge, me: Id, side: f32, other: Option<&Pad>) -> Option<Pad> {
+    /// The edge is where the opening ends, from the hinge: a door of two leaves goes on to the hinge of the other.
+    fn pad(&self, p: &Bridge, me: Id, side: f32, edge: f32, other: Option<&Pad>) -> Option<Pad> {
         let (from, to, step) = WALL;
         let sign = self.width.signum();
         let height = CAMERA.2 - LOWERED;
@@ -240,7 +282,7 @@ impl Leaf {
                 whole.then(|| self.pad_at(p, side, along, first))
             })
         };
-        let first = try_from(self.width, sign);
+        let first = try_from(edge, sign);
         if first.is_some_and(|q| other.is_none_or(|o| distance(o.pos, q.pos) >= APART)) {
             return first;
         }
@@ -256,6 +298,18 @@ impl Leaf {
         let pad = Pad { pos, heading: n[0].atan2(-n[1]).rem_euclid(2.0 * PI), out: n, interior: 0 };
         Pad { interior: p.interior_at(pad.front(0.2)), ..pad }
     }
+}
+
+/// What a door is for.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Sort {
+    Painted,
+    /// Between two rooms.
+    Hall,
+    /// To the street. If it is known, a point on the side that is not the street.
+    Street(Option<V3>),
+    /// Outdoors, or of a building the player cannot go into.
+    Yard,
 }
 
 /// A keypad on the wall: the origin of its model, how it is turned, and the way its front faces.
@@ -276,38 +330,25 @@ impl Pad {
     }
 }
 
-/// A door with a keypad, while it is near the player.
-struct Known {
-    /// Which one it is in the save.
-    pos: V3,
-    was_free: bool,
-    leaf: Option<Leaf>,
-    /// On the side it faces, and on the other; the ones still to be worked out come first.
-    pads: [Option<Pad>; 2],
-    pads_left: usize,
-    tries: u8,
-    look_at: f64,
-    /// Somebody is going through: since when, and until when at least.
-    pass: Option<(f64, f64)>,
-    closing: bool,
+/// What the mod last told a door to do.
+#[derive(Clone, Copy, Debug, Default)]
+struct Hinge {
     push_at: f64,
     pushed: bool,
-    said: bool,
+    /// Whether the game held it in place when the mod first had it: it does again when the mod is done with it.
+    was_stuck: Option<bool>,
 }
 
-impl Known {
-    fn new(d: &Door) -> Self {
-        Known { pos: d.pos, was_free: d.was_free, leaf: None, pads: [None; 2], pads_left: 2, tries: 0, look_at: 0.0, pass: None, closing: false, push_at: 0.0, pushed: false, said: false }
-    }
-    /// How long it waits at least for who goes through.
-    fn patience(&self) -> f64 {
-        if self.leaf.is_some_and(|l| l.is_garage()) { PASS_BY_CAR } else { PASS }
-    }
+impl Hinge {
     /// Keeps it open, or closes it and only then locks it or not: true when there is nothing left to do.
     fn hold(&mut self, p: &Bridge, now: f64, door: u64, open: bool, locks: bool) -> bool {
+        self.was_stuck.get_or_insert_with(|| p.door_is_stuck(door));
+        self.turn(p, now, door, open, locks, false)
+    }
+    fn turn(&mut self, p: &Bridge, now: f64, door: u64, open: bool, locks: bool, sticks: bool) -> bool {
         if open {
-            if p.door_is_locked(door) {
-                p.lock_door(door, false);
+            if p.door_is_locked(door) || p.door_is_stuck(door) {
+                p.lock_door(door, false, false);
                 self.push_at = now;
             }
             if now >= self.push_at {
@@ -319,14 +360,61 @@ impl Known {
         if std::mem::take(&mut self.pushed) {
             p.swing_door(door, false);
         }
-        if p.door_is_locked(door) == locks {
+        if (p.door_is_locked(door), p.door_is_stuck(door)) == (locks, sticks) {
             return true;
         }
         if !p.door_is_closed(door) {
             return false;
         }
-        p.lock_door(door, locks);
+        p.lock_door(door, locks, sticks);
         true
+    }
+    /// The same, for the last time: told to close only once.
+    fn let_go(&mut self, p: &Bridge, now: f64, door: u64, locks: bool) -> bool {
+        self.pushed |= !p.door_is_closed(door) && self.push_at < f64::MAX;
+        if self.pushed {
+            self.push_at = f64::MAX;
+        }
+        self.turn(p, now, door, false, locks, self.was_stuck.unwrap_or_default())
+    }
+}
+
+/// A door between two rooms, that stays open.
+struct Hall {
+    leaf: Leaf,
+    was_free: bool,
+    hinge: Hinge,
+}
+
+/// A door with a keypad, while it is near the player.
+struct Known {
+    /// Which one it is in the save.
+    pos: V3,
+    was_free: bool,
+    leaf: Option<Leaf>,
+    /// The other half, when it has two leaves: it does what this one does.
+    twin: Option<(u64, Hinge)>,
+    /// Where its hinge is, along this one.
+    edge: Option<f32>,
+    /// On the side it faces, and on the other; the ones still to be worked out come first.
+    pads: [Option<Pad>; 2],
+    pads_left: usize,
+    tries: u8,
+    look_at: f64,
+    /// Somebody is going through: since when, and until when at least.
+    pass: Option<(f64, f64)>,
+    closing: bool,
+    hinge: Hinge,
+    said: bool,
+}
+
+impl Known {
+    fn new(d: &Door) -> Self {
+        Known { pos: d.pos, was_free: d.was_free, leaf: None, twin: None, edge: None, pads: [None; 2], pads_left: 2, tries: 0, look_at: 0.0, pass: None, closing: false, hinge: Hinge::default(), said: false }
+    }
+    /// How long it waits at least for who goes through.
+    fn patience(&self) -> f64 {
+        if self.leaf.is_some_and(|l| l.is_garage()) { PASS_BY_CAR } else { PASS }
     }
 }
 
@@ -335,6 +423,17 @@ impl Known {
 pub struct Bare {
     pub leaf: Leaf,
     pub is_locked: bool,
+}
+
+/// A door to the street that has no keypad yet.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Untouched {
+    pub leaf: Leaf,
+    pub was_locked: bool,
+    /// A point on the side that is not the street, if it is known.
+    pub inside: Option<V3>,
+    /// The number of its other half, or 0.
+    pub twin: u64,
 }
 
 /// Someone who may be going through: where, and who follows the player.
@@ -350,9 +449,13 @@ pub struct Doors {
     /// The ones that lost their keypad and go back to what they were, and until when that is tried.
     leaving: Vec<(Known, f64)>,
     bare: Option<Bare>,
-    /// The doors already looked at in this area: which ones are real.
-    real: Vec<(u64, bool)>,
+    /// The doors already looked at in this area: what each one is for.
+    sorts: Vec<(u64, Sort)>,
     bare_at: f64,
+    /// The ones that stay open, and the things that are not doors, in order and until when.
+    halls: Vec<Hall>,
+    looked: Vec<(Id, f64)>,
+    survey_at: f64,
     due: f64,
     /// Where each one of the gang was in the last look.
     walkers: Vec<V3>,
@@ -391,7 +494,21 @@ impl Doors {
     /// The gang keeps away for a while: the doors go back to what they were.
     pub fn let_go(&mut self, now: f64) {
         self.leaving.extend(self.known.drain(..).map(|k| (k, now + 10.0)));
+        self.close_halls(now, |_| false);
         self.bare = None;
+    }
+    /// The ones between two rooms go back to what they were, except the ones that are still of the gang.
+    pub fn close_halls(&mut self, now: f64, stays: impl Fn(V3) -> bool) {
+        if self.halls.iter().all(|h| stays(h.leaf.pos)) {
+            return;
+        }
+        let (stay, go): (Vec<Hall>, Vec<Hall>) = self.halls.drain(..).partition(|h| stays(h.leaf.pos));
+        self.halls = stay;
+        self.leaving.extend(go.into_iter().map(|h| {
+            let l = h.leaf;
+            let door = Door { id: l.door, pos: l.pos, heading: l.heading, width: l.width, open: false, faces_out: false, was_free: h.was_free, by: 0 };
+            (Known { leaf: Some(l), hinge: h.hinge, ..Known::new(&door) }, now + 10.0)
+        }));
     }
 
     /// The door is open for somebody to go through.
@@ -417,7 +534,8 @@ impl Doors {
             let is_garage = k.leaf.is_some_and(|l| l.is_garage());
             k.pass = k.pass.filter(|_| is_garage).map(|_| (now - WAITS, now));
             k.closing = true;
-            k.pushed = true;
+            k.hinge.pushed = true;
+            k.twin.iter_mut().for_each(|t| t.1.pushed = true);
         }
     }
 
@@ -425,10 +543,83 @@ impl Doors {
     pub fn can_fit(&self, p: &Bridge, me: Id, player: V3) -> Option<Bare> {
         let b = self.bare?;
         let side = SIDES[!b.leaf.is_faced(player) as usize];
-        b.leaf.pad(p, me, side, None).map(|_| b)
+        b.leaf.pad(p, me, side, b.leaf.width, None).map(|_| b)
     }
 
-    /// Looks for a real door without a keypad right next to the player.
+    /// What this door is for. What the game may not have ready yet is not remembered.
+    fn sort_of(&mut self, p: &Bridge, me: Id, h: Id, leaf: &Leaf) -> Sort {
+        if let Some((_, sort)) = self.sorts.iter().find(|(d, _)| *d == leaf.door) {
+            return *sort;
+        }
+        let sort = leaf.sort(p, me, h);
+        if sort != Sort::Yard {
+            p.log_line(&format!("door {:016X} at {:.2}, {:.2}, {:.2}: {sort:?}", leaf.door, leaf.pos[0], leaf.pos[1], leaf.pos[2]));
+            self.sorts.push((leaf.door, sort));
+        }
+        sort
+    }
+    /// Looks for the doors of the place the player is at that nobody touched yet. The ones between two rooms stay open from
+    /// now on; the answer is the ones to the street.
+    pub fn survey(&mut self, p: &Bridge, now: f64, me: Id, player: V3, doors: &[Door], plain: &[u32], holds: impl Fn(V3) -> bool) -> Vec<Untouched> {
+        if now < self.survey_at {
+            return Vec::new();
+        }
+        self.survey_at = now + SURVEYS;
+        self.looked.retain(|x| x.1 > now);
+        let mut around = p.everything(Kind::Thing, player, SEES);
+        around.extend(p.things_around(player, SEES, me));
+        around.sort_unstable();
+        around.dedup();
+        let mut found: Vec<Untouched> = Vec::new();
+        for h in around {
+            let Err(place) = self.looked.binary_search_by_key(&h, |x| x.0) else { continue };
+            let Some(leaf) = Leaf::read_from(p, h) else {
+                self.looked.insert(place, (h, now + AGAIN * (1.0 + (place % 8) as f64 / 8.0)));
+                continue;
+            };
+            let is_known = doors.iter().any(|d| d.id == leaf.door) || self.halls.iter().any(|x| x.leaf.door == leaf.door)
+                || self.known.iter().any(|k| k.twin.is_some_and(|t| t.0 == leaf.door));
+            if is_known || !holds(leaf.pos) || !p.door_is_here(leaf.door) {
+                continue;
+            }
+            // How it stands closed is only known while it is closed, and the game leaves some of the street wide open.
+            if !p.door_is_closed(leaf.door) {
+                let way = p.pos(h).and_then(|q| ways::at(q).or_else(|| ways::under(q).filter(|_| leaf.is_garage())));
+                if matches!(way, Some(Way::Street(_))) && !plain.contains(&Door::mark(leaf.door)) {
+                    p.log_once(leaf.door, &format!("door {:016X} at {:.2}, {:.2}, {:.2}: the game leaves it open", leaf.door, leaf.pos[0], leaf.pos[1], leaf.pos[2]));
+                    p.swing_door(leaf.door, false);
+                }
+                continue;
+            }
+            let was_locked = p.door_is_locked(leaf.door);
+            match self.sort_of(p, me, h, &leaf) {
+                Sort::Painted | Sort::Yard => {}
+                Sort::Hall => {
+                    self.leaving.retain(|(k, _)| k.pos != leaf.pos);
+                    self.halls.push(Hall { leaf, was_free: !was_locked, hinge: Hinge::default() });
+                }
+                Sort::Street(inside) => match self.known.iter_mut().find(|k| k.leaf.is_some_and(|l| l.is_twin(&leaf))) {
+                    Some(k) => {
+                        k.twin = Some((leaf.door, Hinge::default()));
+                        // The wall beyond the other half is one more where the keypads can go.
+                        k.edge = k.leaf.map(|l| { let (a, h) = (l.along(), leaf.pos); (h[0] - l.pos[0]) * a[0] + (h[1] - l.pos[1]) * a[1] });
+                        (k.pads_left, k.tries) = (2, 0);
+                    }
+                    None => match found.iter_mut().find(|u| u.leaf.is_twin(&leaf)) {
+                        Some(u) => u.twin = leaf.door,
+                        None => found.push(Untouched { leaf, was_locked, inside, twin: 0 }),
+                    },
+                },
+            }
+        }
+        found
+    }
+    /// Another door of the area became the gang's, or stopped being: it is looked at again at once.
+    pub fn survey_soon(&mut self) {
+        self.survey_at = 0.0;
+    }
+
+    /// Looks for a real door without a keypad right next to the player, and not between two rooms.
     pub fn look_for_bare(&mut self, p: &Bridge, now: f64, me: Id, player: V3, doors: &[Door], wanted: bool, holds: impl Fn(V3) -> bool) {
         if now < self.bare_at {
             return;
@@ -438,24 +629,18 @@ impl Doors {
         if !wanted {
             return;
         }
-        let mut found: Vec<Leaf> = p.things_around(player, LOOKS, me).into_iter().filter_map(|h| Leaf::read_from(p, h)).collect();
-        found.retain(|l| holds(l.pos) && doors.iter().all(|d| d.id != l.door) && l.is_close(player));
-        found.sort_by(|a, b| a.away(player).total_cmp(&b.away(player)));
-        for leaf in found {
+        let mut found: Vec<(Id, Leaf)> = p.things_around(player, LOOKS, me).into_iter().filter_map(|h| Some((h, Leaf::read_from(p, h)?))).collect();
+        found.retain(|(_, l)| holds(l.pos) && doors.iter().all(|d| d.id != l.door) && l.is_close(player));
+        found.sort_by(|a, b| a.1.away(player).total_cmp(&b.1.away(player)));
+        for (h, leaf) in found {
             // An open one is not where the ray looks for it.
             if !p.door_is_here(leaf.door) || !p.door_is_closed(leaf.door) {
                 continue;
             }
-            let real = match self.real.iter().find(|(d, _)| *d == leaf.door) {
-                Some((_, real)) => *real,
-                None => {
-                    let real = leaf.is_real(p, me);
-                    p.log_line(&format!("door {:016X} at {:.2}, {:.2}, {:.2}: {}", leaf.door, leaf.pos[0], leaf.pos[1], leaf.pos[2], if real { "a real one" } else { "only painted on the wall" }));
-                    self.real.push((leaf.door, real));
-                    real
-                }
-            };
-            if real {
+            if self.known.iter().any(|k| k.twin.is_some_and(|t| t.0 == leaf.door)) {
+                continue;
+            }
+            if matches!(self.sort_of(p, me, h, &leaf), Sort::Street(_) | Sort::Yard) {
                 self.bare = Some(Bare { leaf, is_locked: p.door_is_locked(leaf.door) });
                 return;
             }
@@ -469,7 +654,7 @@ impl Doors {
             if let Some(l) = k.leaf {
                 k.pads_left -= 1;
                 let i = 1 - k.pads_left;
-                k.pads[i] = l.pad(p, me, SIDES[i], k.pads[0].filter(|_| i == 1).as_ref()).or(k.pads[i]);
+                k.pads[i] = l.pad(p, me, SIDES[i], k.edge.unwrap_or(l.width), k.pads[0].filter(|_| i == 1).as_ref()).or(k.pads[i]);
                 if k.pads_left == 0 && k.pads.contains(&None) && k.tries < TRIES {
                     (k.pads_left, k.tries, k.look_at) = (2, k.tries + 1, now + 1.0);
                 } else if k.pads_left == 0 && !std::mem::replace(&mut k.said, true) {
@@ -488,7 +673,7 @@ impl Doors {
         for (k, d) in self.known.iter_mut().zip(doors) {
             if distance(k.pos, player) > REACH {
                 // The game takes them away without a word, and brings them back as they were made.
-                (k.leaf, k.pass, k.pushed) = (None, None, false);
+                (k.leaf, k.twin, k.pass, k.hinge) = (None, None, None, Hinge::default());
                 continue;
             }
             if !p.door_is_here(d.id) {
@@ -520,8 +705,20 @@ impl Doors {
                     k.pass = None;
                 }
             }
-            k.hold(p, now, l.door, k.pass.is_some(), !d.open);
+            let (open, locks) = (k.pass.is_some(), !d.open);
+            k.hinge.hold(p, now, l.door, open, locks);
+            if let Some((other, hinge)) = k.twin.as_mut().filter(|t| p.door_is_here(t.0)) {
+                hinge.hold(p, now, *other, open, locks);
+            }
         }
+        // The game makes the ones left behind again as they were.
+        self.halls.retain_mut(|h| {
+            let is_near = distance(h.leaf.pos, player) < REACH;
+            if is_near && p.door_is_here(h.leaf.door) {
+                h.hinge.hold(p, now, h.leaf.door, true, false);
+            }
+            is_near
+        });
     }
 
     /// The list of the gang changed, or another place is the headquarters.
@@ -542,17 +739,13 @@ impl Doors {
         self.leaving.retain_mut(|(k, until)| {
             let Some(l) = k.leaf.filter(|l| now < *until && p.door_is_here(l.door)) else { return false };
             let locks = !k.was_free;
-            k.pushed |= !p.door_is_closed(l.door) && k.push_at < f64::MAX;
-            // Told to close only once.
-            if k.pushed {
-                k.push_at = f64::MAX;
-            }
-            !k.hold(p, now, l.door, false, locks)
+            let rest = k.twin.as_mut().is_none_or(|(other, hinge)| !p.door_is_here(*other) || hinge.let_go(p, now, *other, locks));
+            !(k.hinge.let_go(p, now, l.door, locks) && rest)
         });
     }
     /// With the gang away, only the ones that go back to what they were.
     pub fn rest(&mut self, p: &Bridge, now: f64) {
-        if !self.known.is_empty() {
+        if !self.known.is_empty() || !self.halls.is_empty() {
             self.let_go(now);
         }
         if now >= self.due && !self.leaving.is_empty() {

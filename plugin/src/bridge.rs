@@ -96,6 +96,7 @@ pub mod screen {
     pub const TEXT_KEY: usize = 55;
     pub const MAP_STYLE_ADD: usize = 61;
     pub const MAP_SPRITE_ADD: usize = 63;
+    pub const PHONE_HOME_APPS: usize = 67;
     pub const PICTURE_RGBA: usize = 71;
     pub const PHONE_GRID_SNAPSHOT: usize = 72;
     pub const MAP_SPRITE_SWAP: usize = 73;
@@ -163,6 +164,27 @@ pub struct PhoneTile {
     pub icon: u64,
     pub is_on: u32,
     pub has_dot: u32,
+}
+
+/// The page of the phone's home screen that shows, with what is on it (`vise_gameui_phone_home_v1`).
+#[repr(C)]
+pub struct PhonePage {
+    pub free: u32,
+    pub page: u32,
+    pub pages: u32,
+    pub overflow: u32,
+    pub count: u32,
+    pub apps: [[u32; 70]; 64],
+}
+
+/// Where an app is on the phone's home screen, with how many icons there are on that page.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HomePlace {
+    /// VISE does not know that screen now.
+    Unknown,
+    /// With more apps than places, VISE makes pages: it is not on the one that shows.
+    Elsewhere,
+    At(i32, i32),
 }
 
 /// What is behind a figure on the map.
@@ -640,6 +662,10 @@ impl Bridge {
     pub fn icon_without(&self, n: i32, modifier: u32) {
         self.invoke(0xC287_3E90_4FA6_2842, a().i32(n).u32(modifier));
     }
+    /// Another figure for an icon that is on the map, with the name it had.
+    pub fn icon_figure(&self, n: i32, figure: u32) {
+        self.invoke(0xF812_ADA3_8B08_B2CD, a().i32(n).u32(figure).b(false));
+    }
     pub fn icon_name(&self, n: i32, key_hash: u32) {
         self.invoke(0xDDBB_343E_2839_E45E, a().i32(n).u32(key_hash));
     }
@@ -883,17 +909,23 @@ impl Bridge {
         s.size = std::mem::size_of::<HomeScreen>() as u32;
         (self.succeeded("phone_screen_state", f(ctx, &mut s)) && s.is_open != 0).then_some(s)
     }
-    /// Where this app is on the phone's home screen and how many icons there are. Only while VISE knows that screen.
-    pub fn home_place(&self, app: u32) -> Option<(i32, i32)> {
-        let (ctx, f) = self.from_table(screen::PHONE_GRID_SNAPSHOT)?;
+    pub fn home_place(&self, app: u32) -> HomePlace {
+        let Some((ctx, f)) = self.from_table(screen::PHONE_GRID_SNAPSHOT) else { return HomePlace::Unknown };
         let f: extern "C" fn(*mut c_void, *mut PhoneGrid) -> i32 = unsafe { std::mem::transmute(f) };
         let mut g: PhoneGrid = unsafe { std::mem::zeroed() };
         g.size = std::mem::size_of::<PhoneGrid>() as u32;
         if f(ctx, &mut g) != 0 {
-            return None;
+            return HomePlace::Unknown;
         }
         let tiles = &g.tiles[..(g.count as usize).min(64)];
-        tiles.iter().position(|t| t.app == app).map(|i| (i as i32, tiles.len() as i32))
+        tiles.iter().position(|t| t.app == app).map_or(HomePlace::Elsewhere, |i| HomePlace::At(i as i32, tiles.len() as i32))
+    }
+    /// The page of the phone's home screen that shows, from 0, and how many there are.
+    pub fn home_pages(&self) -> Option<(u32, u32)> {
+        let (ctx, f) = self.from_table(screen::PHONE_HOME_APPS)?;
+        let f: extern "C" fn(*mut c_void, *mut PhonePage) -> i32 = unsafe { std::mem::transmute(f) };
+        let mut s: PhonePage = unsafe { std::mem::zeroed() };
+        (f(ctx, &mut s) == 0).then_some((s.page, s.pages))
     }
     /// While on, the phone's home screen does not get this button press: it belongs to the mod's screen. Every "on"
     /// needs an "off", or the phone stops responding.

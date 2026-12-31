@@ -41,6 +41,8 @@ const LOOKS: f64 = 3.0;
 /// never shows: each one asked for may be lying around somewhere.
 const HANDS: f32 = 4.0;
 const APART: f64 = 5.0;
+/// Seconds after which one that is gone was taken by the game, and not lost by the mod.
+const SOON: f64 = 8.0;
 const MOST: u32 = 3;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -62,8 +64,14 @@ fn find(p: &Bridge, model: &str, pos: V3, radius: f32) -> Option<Id> {
     if !is_high(model) {
         return p.find_first(mm3_64(model), pos, radius);
     }
-    let from = [pos[0], pos[1], pos[2] + SEEN_FROM];
-    p.find_first(mm3_64(model), from, radius + SEEN_FROM / 2.0).filter(|h| p.pos(*h).is_some_and(|q| distance(q, pos) < radius))
+    let look = |x: f32, y: f32, more: f32| p.find_first(mm3_64(model), [x, y, pos[2] + SEEN_FROM], radius + SEEN_FROM / 2.0 + more).and_then(|h| Some((h, p.pos(h)?)));
+    let (h, q) = look(pos[0], pos[1], 0.0)?;
+    if distance(q, pos) < radius {
+        return Some(h);
+    }
+    // The one on the other side of a thin wall is closer: this one is looked for from farther away from it.
+    let away = [pos[0] - q[0], pos[1] - q[1]].map(|v| v * 2.0);
+    look(pos[0] + away[0], pos[1] + away[1], away[0].hypot(away[1])).filter(|(_, q)| distance(*q, pos) < radius).map(|x| x.0)
 }
 fn create(p: &Bridge, model: &str, pos: V3) -> bool {
     let up = if is_high(model) { HIGH.1 } else { 0.0 };
@@ -100,6 +108,9 @@ struct Placed {
     times: u32,
     /// Where it was already checked that none was left from before: the creation goes in another frame.
     looked_at: Option<V3>,
+    /// When it was last asked for, and how many times in a row it was gone right after.
+    asked_at: f64,
+    gone: u32,
     /// The room it said it is in, for the ones that can have the origin under the floor; 0 when it never said.
     room: Option<u32>,
 }
@@ -176,7 +187,7 @@ impl Props {
         for q in wanted {
             match self.placed.iter_mut().find(|p| p.wanted.key_hash == q.key_hash) {
                 Some(p) => p.wanted = q,
-                None => self.placed.push(Placed { placed_at: (q.pos, q.heading), wanted: q, phase: Phase::New, at: now, times: 0, looked_at: None, room: None }),
+                None => self.placed.push(Placed { placed_at: (q.pos, q.heading), wanted: q, phase: Phase::New, at: now, times: 0, looked_at: None, asked_at: f64::MIN, gone: 0, room: None }),
             }
         }
     }
@@ -309,7 +320,7 @@ impl Props {
                     return;
                 }
                 x.phase = Phase::Requested;
-                x.at = now;
+                (x.at, x.asked_at) = (now, now);
             }
             Phase::Requested => match find(p, x.wanted.model, x.placed_at.0, FREE) {
                 Some(h) => {
@@ -378,7 +389,10 @@ impl Props {
                         }
                         // If there is none here, the equal ones at this point are gone too.
                         for x in self.placed.iter_mut().filter(|x| x.phase == Phase::Ready && x.wanted.model == model && distance(x.placed_at.0, pos) < NEAR) {
-                            (x.phase, x.at, x.times, x.room) = (Phase::New, now, 0, None);
+                            x.gone = if now - x.asked_at < SOON { x.gone + 1 } else { 0 };
+                            // One that is never found again right after it was made may be there all the same: no more of it.
+                            x.phase = if x.gone < MOST { Phase::New } else { Phase::Failed };
+                            (x.at, x.times, x.room) = (if x.gone < MOST { now } else { f64::MAX }, 0, None);
                         }
                     }
                 }

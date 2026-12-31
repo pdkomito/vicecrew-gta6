@@ -2,12 +2,14 @@
 //! `street.rs`.
 
 use crate::bridge::{Bridge, Id, Image, Save, DELIVERY, V3};
+use crate::bare::Bare;
 use crate::cars::Cars;
 use crate::cast::{Actor, Cast};
 use crate::closeup::{Closeup, Hand};
 use crate::controls::{ARROWS, DISABLE, LETTERS, PHONE};
 use crate::crew::Crew;
 use crate::doors::Doors;
+use crate::lights::Lights;
 use crate::focus::Focus;
 use crate::glass::{in_hand, Glass, Route};
 use crate::heist::Heist;
@@ -100,6 +102,9 @@ pub struct Mod {
     home: HomeIcon,
     reopening: Reopening,
     forgotten: Forgotten,
+    /// The player was told in this session that the app is on another page of the phone, and when to see if it is.
+    told_page: bool,
+    page_due: f64,
     glass: Glass,
     lowering: Option<Lowering>,
     /// How many times the player pressed Back inside the app, and the last one.
@@ -115,6 +120,7 @@ pub struct Mod {
     pub(crate) cast: Cast,
     pub(crate) crew: Crew,
     pub(crate) cars: Cars,
+    pub(crate) bare: Bare,
     pub(crate) recruits: Recruits,
     pub(crate) talk: Talk,
     pub(crate) war: Option<War>,
@@ -139,6 +145,7 @@ pub struct Mod {
     pub(crate) player_health: i32,
     pub(crate) heist: Heist,
     pub(crate) doors: Doors,
+    pub(crate) lights: Lights,
     /// The camera in front of a keypad.
     pub(crate) closeup: Closeup,
     closeup_health: i32,
@@ -217,6 +224,8 @@ impl Mod {
             home: HomeIcon::default(),
             reopening: Reopening::default(),
             forgotten: Forgotten::default(),
+            told_page: false,
+            page_due: 0.0,
             glass: Glass::default(),
             lowering: None,
             back_presses: (0, 0.0),
@@ -229,6 +238,7 @@ impl Mod {
             cast: Cast::default(),
             crew: Crew::default(),
             cars: Cars::default(),
+            bare: Bare::default(),
             recruits: Recruits::default(),
             talk: Talk::default(),
             war: None,
@@ -245,6 +255,7 @@ impl Mod {
             player_health: 0,
             heist: Heist::default(),
             doors: Doors::default(),
+            lights: Lights::default(),
             closeup: Closeup::default(),
             closeup_health: 0,
             hand: Hand::default(),
@@ -738,14 +749,20 @@ impl Mod {
             opened_by = Some("the icon");
         }
         if let Some(down) = at_home {
-            if self.home.is_pressed(down) && opened_by.is_none() && in_hand(&self.p, who) {
+            if self.home.is_pressed(down) && opened_by.is_none() && !self.forgotten.is_elsewhere() && in_hand(&self.p, who) {
                 opened_by = Some("the key, with the icon forgotten by VISE");
             }
         }
         if self.forgotten.is_pressed() {
             opened_by = opened_by.or(Some("the key, with the home screen lost by VISE"));
         }
+        if self.forgotten.is_elsewhere() && opened_by.is_none() {
+            self.tell_the_page();
+        }
         if let Some(way) = opened_by.filter(|_| self.idle()) {
+            if self.p.home_pages().is_some_and(|(at, _)| at > 0) {
+                self.knows_the_page();
+            }
             self.home.did_open();
             self.p.app_dot(a, false);
             // It has nowhere to be on, for VISE.
@@ -765,6 +782,27 @@ impl Mod {
         }
         if self.on_phone() {
             self.glass.tend(&self.p, self.now, who, pos);
+        }
+    }
+
+    /// With other mods on the phone the app can end up on its second page, which nothing on the screen gives away: the player
+    /// hears it once, unless they already opened the app from there.
+    fn tell_the_page(&mut self) {
+        let knows = self.told_page || self.gang.as_ref().is_some_and(|g| g.knows_page);
+        if knows || !self.idle() || self.on_mission || !Self::turn(self.now, &mut self.page_due, 0.5) {
+            return;
+        }
+        // Without another page, the app only waits for the phone to open again.
+        if self.p.home_pages().is_some_and(|(at, all)| at + 1 < all) {
+            self.p.subtitle(t("ViceCrew is on the next page of the phone. Go down past the last row"), 7000);
+            self.p.log_line("phone: the app is on the next page; the player was told");
+            self.knows_the_page();
+        }
+    }
+    fn knows_the_page(&mut self) {
+        self.told_page = true;
+        if let Some(g) = self.gang.as_mut().filter(|g| g.founded && !g.knows_page) {
+            (g.knows_page, self.save_at) = (true, 0.0);
         }
     }
 
@@ -1031,7 +1069,7 @@ impl Mod {
                 }
             }
             Request::Disbanded => self.start_over(),
-            Request::Ordered(Order::Report) | Request::Founded | Request::Renamed => {}
+            Request::Ordered(Order::Report) | Request::Founded | Request::Renamed | Request::Left(_) => {}
             Request::Ordered(_) => self.crew.nobody_waits(),
         }
     }
@@ -1202,6 +1240,8 @@ impl Mod {
             self.display.free_pictures(&self.p);
             self.marks.remove_every(&self.p);
             self.official.show_every(&self.p);
+            self.bare.leave(&self.p);
+            self.lights.leave(&self.p);
             self.glass.release(&self.p);
             self.crew.leave(self.now);
             self.cast.erase_all(&self.p, self.now);

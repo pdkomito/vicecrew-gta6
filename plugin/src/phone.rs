@@ -1,6 +1,6 @@
 //! The game's phone while the mod's app is open: the button presses it must not receive, and how to put it away.
 
-use crate::bridge::{HomeScreen, Id, Bridge};
+use crate::bridge::{Bridge, HomePlace, HomeScreen, Id};
 use crate::controls::PHONE;
 use crate::glass::in_hand;
 use crate::keys::{Key, Keys, COUNT};
@@ -221,8 +221,9 @@ pub struct Forgotten {
     was_open: bool,
     /// Something was pressed that can take the player out of the home screen.
     has_left: bool,
-    /// Where the app is and how many icons there are, from while VISE knew.
+    /// Where the app is and how many icons there are, from while VISE knew. None on the pages without it.
     place: Option<(i32, i32)>,
+    is_elsewhere: bool,
     slot: i32,
     /// Fillings and place of VISE's last answer, and when to ask again for a place it did not give.
     seen: (u64, i32),
@@ -241,6 +242,10 @@ impl Forgotten {
     /// VISE does not know the home screen, and the player has it in hand.
     pub fn is_on(&self) -> bool {
         self.is_on
+    }
+    /// The page of the home screen that shows is not the one of the app.
+    pub fn is_elsewhere(&self) -> bool {
+        self.is_elsewhere
     }
     pub fn on_ours(&self) -> bool {
         self.is_on && self.place.is_some_and(|(ours, _)| ours == self.slot)
@@ -271,7 +276,7 @@ impl Forgotten {
         if is_open {
             if !was_open && !std::mem::take(&mut self.is_on) {
                 // The highlight begins on the first icon, and VISE only says so when it moves.
-                (self.slot, self.has_left, self.next) = (0, false, None);
+                (self.slot, self.has_left, self.next, self.is_elsewhere) = (0, false, None, false);
             }
             if let Some(to) = self.step(&pressed) {
                 self.next = Some((to, now));
@@ -279,7 +284,11 @@ impl Forgotten {
             if let Some(s) = p.home_screen() {
                 let answer = (s.fills, s.slot);
                 if self.seen != answer || self.place.is_none() && now >= self.ask_at {
-                    self.place = p.home_place(app).or(self.place.filter(|_| s.fills == self.seen.0));
+                    (self.place, self.is_elsewhere) = match p.home_place(app) {
+                        HomePlace::At(i, n) => (Some((i, n)), false),
+                        HomePlace::Elsewhere => (None, true),
+                        HomePlace::Unknown => (self.place.filter(|_| s.fills == self.seen.0), self.is_elsewhere),
+                    };
                     if s.slot >= 0 {
                         (self.slot, self.has_left, self.next) = (s.slot, false, None);
                     }

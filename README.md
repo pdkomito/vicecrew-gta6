@@ -2,7 +2,7 @@
 
 ![ViceCrew: the player and four crew members on an Ocean Beach sidewalk at sunset](docs/images/cover.jpg)
 
-![version 0.1.0](https://img.shields.io/badge/version-0.1.0-f9489e?style=for-the-badge)
+![version 0.2.0](https://img.shields.io/badge/version-0.2.0-f9489e?style=for-the-badge)
 ![GTA VI 1.0.2.1](https://img.shields.io/badge/GTA_VI-1.0.2.1-5b1a73?style=for-the-badge)
 ![VISE 1.1.0](https://img.shields.io/badge/VISE-1.1.0-5b1a73?style=for-the-badge)
 ![English and Portuguese](https://img.shields.io/badge/languages-EN_|_PT--BR-5b1a73?style=for-the-badge)
@@ -39,12 +39,12 @@ Offline story mode only. The mod never goes online.
 ## Install
 
 1. **Close the game** and back up your save folder.
-2. Download `ViceCrew-0.1.0.zip` from [Releases](https://github.com/pdkomito/vicecrew-gta6/releases/latest).
+2. Download `ViceCrew-0.2.0.zip` from [Releases](https://github.com/pdkomito/vicecrew-gta6/releases/latest).
 3. Open your VISE folder, the one with `vise_core.dll`.
 4. Extract the ZIP there and let it merge the `plugins` folder. You should have `plugins/vicecrew.asi`.
 5. Start the game and load a save.
 
-**Did it work?** `vise.log`, in the same folder, has the line `vicecrew: version 0.1.0 loaded`, and the app with the crown is on the phone.
+**Did it work?** `vise.log`, in the same folder, has the line `vicecrew: version 0.2.0 loaded`, and the app with the crown is on the phone.
 
 ## How to play
 
@@ -141,16 +141,19 @@ Bring at least two armed people into a store, a bank or a jewelry shop, and rob 
 
 ![The keypad next to an open door of the headquarters](docs/images/16-door-keypad.jpg)
 
-Go up to a locked door or a garage of the headquarters and put a keypad on it. You choose the four digits.
+At every place of the gang, the doors and garages to the street come locked, with a keypad on each side. You choose the four digits the first time you go in. The doors between rooms stay open.
 
-- **Open** lets you, the crew and the car through.
-- **Keep closed** locks it: from outside it asks for the code. **Keep open** lets anyone through.
+- **Open** lets you, the crew and the car through. From outside it asks for the code.
+- **Keep open** lets anyone through. **Keep closed** locks it again.
+- **Remove the keypad** gives the door back to the game. Only the character who put one there by hand can take it off.
 - Three wrong codes in a row give you a shock.
-- Only the character who put the keypad there can take it off.
+
+The lights stay on until you use a switch on the wall, or **Lights** in the app.
 
 ## Good to know
 
 - The headquarters is always one of the 40 places. Houses and apartments do not count.
+- A place of the gang is only of the gang: the people and the things the game had there leave. The game's shops, the pool tables and the arcade machines stay, and so does what would leave an invisible wall behind. During story missions, or if you lose or abandon the place, they are back.
 - The furniture and the vehicles have to be inside the territory.
 - The gang keeps six vehicles at most.
 - **Controller:** tested with simulated input, not with a physical one yet. If a button does the wrong thing, [open an issue](https://github.com/pdkomito/vicecrew-gta6/issues/new/choose).
@@ -161,6 +164,7 @@ Go up to a locked door or a garage of the headquarters and put a keypad on it. Y
 | Symptom | Check |
 | --- | --- |
 | The app is not on the phone | Look for `vicecrew: version` in `vise.log`. If it is missing, `vicecrew.asi` is not in `plugins`. |
+| The app is not on the phone, and I have other mods with apps | The phone shows 16 apps at a time. Go down past the last row to see the next page. |
 | A choice is locked | The line under it says why. Most of them need you inside the headquarters' territory. |
 | Nobody around here wants to join | Try a street with more people. |
 | My places are not on the map | Say so in an issue, with your `vise.log`. |
@@ -169,6 +173,8 @@ Go up to a locked door or a garage of the headquarters and put a keypad on it. Y
 Still stuck? [Open an issue](https://github.com/pdkomito/vicecrew-gta6/issues/new/choose), say what you did and attach `vise.log`.
 
 ## Remove
+
+To give up on one place: **Headquarters → Abandon the headquarters**, or **Abandon this place** in **Territories**, twice in a row. It goes back to how the game had it, with its people and its things. The gang keeps the cash, the stock and the crew, and can choose another headquarters.
 
 To start over without removing the mod: **Headquarters → Disband the gang**, twice in a row.
 

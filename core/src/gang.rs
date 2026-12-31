@@ -5,6 +5,7 @@ use crate::data::*;
 use crate::lang::t;
 use crate::news::News;
 use crate::places::PLACES;
+use crate::turf;
 use std::f32::consts::FRAC_PI_2;
 
 pub const DAY: i64 = 1440;
@@ -299,11 +300,14 @@ impl Order {
         [Order::Follow, Order::Back, Order::All(Job::Gather), Order::All(Job::Make), Order::All(Job::Sell), Order::All(Job::Guard), Order::Report];
 }
 
-/// The most doors with a keypad, and the digits of the code.
-pub const DOORS_MAX: usize = 8;
+/// The most doors with a keypad, in all and at each place, and the digits of the code.
+pub const DOORS_MAX: usize = 22;
+pub const DOORS_EACH: usize = 12;
+/// The most doors that are remembered to go without one.
+pub const PLAIN_MAX: usize = 16;
 pub const CODE_LENGTH: usize = 4;
 
-/// A door or a garage of the headquarters with the gang's keypad next to it.
+/// A door or a garage from a place of the gang to the street, with the gang's keypad next to it.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Door {
     /// The number the game gives to it.
@@ -330,6 +334,14 @@ impl Door {
     /// Is it of this one? What is not known is not held against anyone.
     pub fn is_of(&self, who: u32) -> bool {
         self.by == 0 || who == 0 || self.by == who
+    }
+    /// How a door that goes without a keypad is remembered.
+    pub fn mark(id: u64) -> u32 {
+        id as u32 ^ (id >> 32) as u32
+    }
+    /// As every door to the street comes: nobody touched it yet.
+    pub fn is_as_given(&self) -> bool {
+        !self.open && self.by == 0
     }
     pub fn is_garage(&self) -> bool {
         self.width.abs() > WIDE
@@ -359,6 +371,12 @@ pub struct Gang {
     pub things: [Option<Spot>; THINGS],
     pub gate: Option<Spot>,
     pub doors: Vec<Door>,
+    /// The doors to the street whose keypad the player took off: none comes back to them by itself.
+    pub plain: Vec<u32>,
+    /// One bit for each place with the lights out.
+    pub dark: u64,
+    /// The player knows the app is on another page of the phone.
+    pub knows_page: bool,
     /// The code of every keypad; empty until the player chooses it.
     pub code: Option<u16>,
     pub attack: Option<Attack>,
@@ -395,6 +413,9 @@ impl Gang {
             things: [None; THINGS],
             gate: None,
             doors: Vec::new(),
+            plain: Vec::new(),
+            dark: 0,
+            knows_page: false,
             code: None,
             attack: None,
             calm: 2 * DAY,
@@ -788,6 +809,7 @@ impl Gang {
             return vec![News::Robbed { by: a.by, cash }];
         }
         self.owners[a.place as usize] = a.by;
+        self.leave_place(a.place);
         self.check_makes();
         vec![News::Lost { by: a.by, place: a.place }]
     }
@@ -964,17 +986,70 @@ impl Gang {
         self.owners[hq.place as usize] = OURS;
         if self.hq != Some(hq) {
             (self.things, self.gate) = ([None; THINGS], None);
-            self.doors.clear();
         }
         self.hq = Some(hq);
     }
-    /// The keypad of this door leaves; the others change places in the list.
+    /// The place goes back to whoever had it before the gang. With the headquarters goes what was placed there; what the
+    /// gang keeps stays with it, for the next one.
+    pub fn abandon(&mut self, place: u8) {
+        self.owners[place as usize] = PLACES[place as usize].owner;
+        if self.attack.is_some_and(|a| a.place == place) {
+            self.attack = None;
+        }
+        if self.hq.is_some_and(|h| h.place == place) {
+            (self.hq, self.things, self.gate) = (None, [None; THINGS], None);
+        }
+        self.leave_place(place);
+        self.check_makes();
+    }
+    /// What the gang has on the walls of a place that is not its own anymore.
+    fn leave_place(&mut self, place: u8) {
+        let area = turf::of_place(place);
+        self.doors.retain(|d| !area.holds(d.pos));
+        self.dark &= !(1 << place);
+    }
+    /// The lights of a place are on until somebody turns them off.
+    pub fn is_lit(&self, place: u8) -> bool {
+        self.dark >> place & 1 == 0
+    }
+    pub fn switch_lights(&mut self, place: u8) {
+        self.dark ^= 1 << place;
+    }
+    /// The keypad of this door leaves, and none comes back by itself; the others change places in the list.
     pub fn take_off(&mut self, door: usize) -> bool {
         let is_there = door < self.doors.len();
         if is_there {
-            self.doors.remove(door);
+            let mark = Door::mark(self.doors.remove(door).id);
+            self.plain.retain(|m| *m != mark);
+            self.plain.push(mark);
+            if self.plain.len() > PLAIN_MAX {
+                self.plain.remove(0);
+            }
         }
         is_there
+    }
+    /// A keypad goes to this door. False when there is no room for one more: the ones of other places as they came, which the
+    /// gang finds again when it goes there, make room for it.
+    pub fn fit(&mut self, door: Door) -> bool {
+        let Some(place) = turf::at(self, door.pos) else { return false };
+        let area = turf::of_place(place as u8);
+        // The player and the mod may ask for the same one at the same moment, and two at one point hide each other.
+        if self.doors.iter().any(|d| d.id == door.id) {
+            return false;
+        }
+        if self.doors.iter().filter(|d| area.holds(d.pos)).count() >= DOORS_EACH {
+            return false;
+        }
+        if self.doors.len() >= DOORS_MAX {
+            let home = turf::of_hq(self);
+            self.doors.retain(|d| !d.is_as_given() || area.holds(d.pos) || home.is_some_and(|h| h.holds(d.pos)));
+        }
+        let has_room = self.doors.len() < DOORS_MAX;
+        if has_room {
+            self.plain.retain(|m| *m != Door::mark(door.id));
+            self.doors.push(door);
+        }
+        has_room
     }
     /// The code is chosen by whoever put the first keypad.
     pub fn chooses_the_code(&self, who: u32) -> bool {

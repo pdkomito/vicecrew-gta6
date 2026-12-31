@@ -1,5 +1,6 @@
 //! ViceCrew, a gang for GTA VI: a VISE plugin.
 
+pub mod bare;
 pub mod bridge;
 pub mod cars;
 pub mod cast;
@@ -15,6 +16,7 @@ pub mod glass;
 pub mod heist;
 pub mod keys;
 pub mod language;
+pub mod lights;
 pub mod lines;
 pub mod marks;
 pub mod official;
